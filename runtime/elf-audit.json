@@ -133,6 +133,13 @@
     "load_align_min": 16384
   },
   {
+    "path": "librg.so",
+    "etype": "EXEC",
+    "machine": 183,
+    "needed": [],
+    "load_align_min": 65536
+  },
+  {
     "path": "libsqlite3.so",
     "etype": "DYN",
     "machine": 183,
