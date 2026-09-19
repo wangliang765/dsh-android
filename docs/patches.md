@@ -40,14 +40,15 @@
 > 3. 挂载行改为**每个插件自己声明**（内联其 `cordis.patch.yml`），Python 不再重复写死契约；
 > 4. 端口拥有的部署关键配置（如 prompt-loader 的 `stateFile` pin）走 `PORT_ROW_OVERRIDES`
 >    合并并**断言落地**，防止内联时被静默覆盖；
-> 5. `assert_mount_rows_resolvable()` 校验每个 `@dsh-external/*` 挂载行在 payload 中可解析。
+> 5. `assert_mount_rows_resolvable()` 校验每个 `@dsh-external/*` 挂载行在 payload 中可解析；
+> 6. `assert_plugin_imports_resolvable()` 校验插件对 payload 内包的**具名导入**确实存在
+>    （见 §0 的 rc.2 settings API 变更——这类错误在 ESM 实例化期抛出，会拖垮整棵树）。
 
 
 > 设计约定：**文本锚点补丁一律 fail-loud**（RuntimeError/SystemExit 带 "drifted; update …"
 > 字样与函数名），宁可构建失败也绝不静默产出半适配 payload。
 
 ### 各补丁的 Android 根因（一句话版）
-
 - **#2/#4**：node-pty/koffi 预编译绑定是 glibc/musl 的，bionic 无法加载；
   koffi 特殊在 rc.2 于模块作用域急切执行 `koffi.pointer("void")`，惰性抛错版仍会炸启动，
   故类型描述符构造器返回哑 token、仅 load()/open() 抛错。
@@ -107,6 +108,34 @@
 7. **会话格式已演进到 v3**（`session-format-v0-to-v1`/`v1-to-v2`/`v2-to-v3`）：
    跨版本升级会触发设备上历史会话的格式迁移，验收需新增"打开升级前创建的会话"一项。
 
+#### 第二轮（PC 启动冒烟暴露的 3 个问题——预检与锚点断言都拦不住）
+
+这三个都是**只有真正 boot 一次**才会暴露的：预检看的是源码结构与锚点字符串，
+而它们要么在 `dsh --dump-config` 的 stderr 里，要么在 ESM 实例化期才抛。
+
+8. **`directory-picker` 行被静默跳过**（见 §二 表格下方的警示）。rc.2 新增行名校验，
+   原地改 `name` 不再生效 → 静默退回 `-auto` → 可达 native 变体（koffi）。
+   预检看不出来（行还在、包也在），**只有 `--dump-config` 会把 skip 原因打到 stderr**。
+9. **koffi 垫片不够用：rc.2 新增模块级 ABI 断言**。`dsh-win32-process` 在模块作用域构建
+   `STARTUPINFOW`/`PROCESS_INFORMATION` 描述符并断言 `.size === 104 / 24`，而
+   `dsh-subprocess-local` **静态且无条件** import 它 → 旧的"返回哑 token"垫片算出
+   `undefined` → 抛错 → **任何非 Windows 宿主（含 Android）启动即挂**。
+   → 垫片升级为**按 Win64 ABI 计算 size 的描述符**（指针 8、long 4、自然对齐 + 尾部填充），
+   两个断言均通过，同时 `load()/open()` 仍 fail-loud。
+10. **`@deepseek-ai/dsh-settings` 被瘦身**：rc.2 只导出
+    `SettingsProvider` / `SettingsConflictError` / `redactSecrets` / default；
+    我们插件的 `installSettingsSection` + `settingsNamespace` **已被上游删除** →
+    ESM 实例化期抛 "does not provide an export named ..." → **整棵树挂掉**。
+    → vision-bridge 迁移到 rc.2 支持的宿主侧写法
+    `ctx.settings.register(ns, schema, { base })`（返回 `get()`/`watch()` 的作用域，
+    注册是 fiber effect，dispose 自动摘除）。同时新增 `assert_plugin_imports_resolvable()`
+    把这类不匹配从"设备启动崩"变成"构建期报错"。
+
+> **PC 启动冒烟（新增回归门）**：`node assembly/loader-dump.mjs` 与
+> 直接跑 `bin.js --profile web --dump-config`。设备无法常连，PC 上跑同一棵组合树是
+> 唯一能提前发现上面三类问题的手段。注意 PC 上需临时禁掉 win32 专属的 `pwsh-sandbox` 行
+> （设备上不存在该行）。
+
 > **版本策略结论**：本次实测印证了"跟 rc 不跟 master"的价值——预检在
 > `dsh-v0.1.5-rc.2` 上报告**结构层 0 drift**，而 0.1.6-alpha 才引入的两处最贵的架构改动
 > （sharp 惰性加载 `createLazyRequire`、profile 解析改为声明式 fallback 表）在 rc.2 上
@@ -120,10 +149,18 @@
 | bash-sandbox | disabled | 无内核 runner：bwrap 需 userns（SELinux 拒），Landlock syscall 对应用域被拦；fail-closed 会饿死依赖方 |
 | sandbox | disabled | OS-runner 导入 koffi（Win32 ACL 后端），bionic 无绑定；bash-local 接管执行器后闲置 |
 | permission | disabled | presets 强制受限执行器（"does not confine" fail-loud）；danger-full-access 下无意义，DSH_PERMISSION_MODE 切 never |
-| directory-picker | 钉 browse 变体 | auto 解析可达 native 变体（koffi Win32 对话框） |
+| directory-picker | **disabled + 另插 browse 行** | ⚠️ 见下（rc.2 起原地改 name 会被静默跳过） |
 | bash-local | insert | 本地子进程执行器（timeoutMs 60000）；两执行器族注册同名 bash 服务，配方必须完整 |
-| dsh-plugin-toggle | insert | 用户插件：浏览器热启停 loader 条目（/dsh-plugin-toggle/list,set 路由） |
-| dsh-vision-bridge | insert | 用户插件：analyze_image 工具，把图片发给视觉路由换文字结论 |
+| dsh-plugin-toggle / dsh-vision-bridge | **不再在此文件** | 已迁到 `plugins/`，挂载行由各插件自己的 `cordis.patch.yml` 生成 |
+
+> ⚠️ **directory-picker 曾静默失效（rc.2 起）**：rc.2 给 patch 加了行名校验，
+> 原地改 `name` 会被判为 mismatch 并**静默跳过**：
+> `patch: name mismatch for "directory-picker" (expected "...-picker-auto", got "...-picker-browse"), skipping`。
+> 于是该行退回 `-auto`，其解析器可达 native 变体（Win32 对话框 worker 拉 koffi）。
+> 正确做法（web-app bundle 注释本身就这么说）：`disabled` 掉 auto 行 + `insert` browse 行。
+> **这类"patch 被静默跳过"只有 `dsh --profile web --dump-config` 才能看出**——
+> 它会把跳过原因打在 stderr，而启动本身照常成功。
+
 
 注意演进：早期版本曾禁用 attachment-local（sharp 无法加载时代）；自 sharp v2 起改为
 **保持挂载**（host-apiproxy 依赖 attachments 服务，禁用会饿死依赖树）。

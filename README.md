@@ -82,10 +82,15 @@ scripts/             rebuild-payload.ps1 全链重建、prep-upstream-worktree.p
 ## 验证体系（全部可重跑）
 
 - **sharp-shim 19 例**（`assembly/sharp-shim/test/`）：`gen-fixtures.js` 确定性生成 10 张 fixture（渐变照片/截图/全不透明 RGBA 陷阱/透明 UI/动画 GIF/EXIF6…），`run-test.mjs` 直接 import **部署包**的 `dsh-attachment-local/lib/index.js`（含全部补丁）走生产全链路。**19/19 通过于 0.1.5-rc.2**。
+- **PC 启动冒烟**：`node assembly/loader-dump.mjs`，以及直接跑部署包的
+  `bin.js --profile web [--dump-config]`。设备无法常连，PC 上跑**同一棵组合树**是发现
+  "patch 行被静默跳过""ESM 导入不存在""模块级 ABI 断言"这三类问题的唯一手段。
+  实测启动到就绪 + `/` 与插件路由均 200。
 - **升级漂移预检**：`python assembly\preflight_upstream.py --ref <tag>`（结构层：路径/行 id/包名/目录深度/engines/会话格式）+ `--payload <dir>`（一次性列出**全部**漂移锚点 + 挂载行可解析性）。退出码 0 无漂移 / 1 有漂移 / 2 致命。
 - **ELF 审计**：`runtime/tools/elfcheck.py` 静态审计全部投放二进制的 PT_LOAD 对齐（16KB 页要求）。
-- **真机冒烟**：`assembly/smoke-probe2.mjs`、`smoke-applist.mjs`、热部署单文件迭代（<1 分钟/轮）。
-- **构建期 fail-loud 契约**：文本锚点漂移、preset 布局变化、插件源缺失、挂载行不可解析——任一发生即**构建失败**，绝不静默产出半适配 payload。
+- **真机冒烟**：`assembly/m1-accept.mjs`、`m2-accept.mjs`、`tier1-accept.mjs`（经 loopback RPC 直驱）。
+- **构建期 fail-loud 契约**：文本锚点漂移、preset 布局变化、插件源缺失、挂载行不可解析、
+  插件具名导入不存在——任一发生即**构建失败**，绝不静默产出半适配 payload。
 
 ## 构建
 

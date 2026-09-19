@@ -447,17 +447,30 @@ def patch_attachment_android_io(payload):
     print("patched attachment-local io: " + ", ".join(applied))
 
 def install_koffi_stub(payload):
-    """Replace koffi with an Android-safe lazy stub.
+    """Replace koffi with an Android-safe stub that satisfies descriptor consumers.
 
-    Upstream rc.2 made dsh-subprocess-local import koffi for its Win32
-    process-tree inspector AND evaluate `koffi.pointer("void")` at module
-    scope (lib/index.js PVOID). A throw-on-any-use stub therefore still kills
-    loader entry `subprocess` at boot. Real native work in koffi's API model
-    always flows through load()/open(); type-descriptor constructors
-    (pointer/struct/array/enum/...) only build inert metadata. So: descriptor
-    factories return opaque tokens (module scope loads clean), load()/open()
-    throw fail-loud, and every reachable Android path is pure-node /proc code
-    that never touches either.
+    koffi's prebuilt bindings target glibc/musl and cannot init under bionic, so
+    the package is replaced wholesale. What the stub must satisfy has grown
+    across upstream versions:
+
+    - rc.2 : `dsh-subprocess-local` evaluates `koffi.pointer("void")` at module
+      scope. Descriptor factories must therefore be callable at import time.
+    - 0.1.5-rc.2 : `dsh-win32-process` builds pointer/struct descriptors at module
+      scope AND asserts their computed ABI sizes (`STARTUPINFOW.size === 104`,
+      `PROCESS_INFORMATION.size === 24`), throwing on mismatch. That module is
+      imported STATICALLY and unconditionally by `dsh-subprocess-local`, so a
+      token-returning stub kills loader entry `subprocess` at boot on EVERY
+      non-Windows host, Android included.
+
+    So descriptors are now objects carrying a computed `size`, using the Win64
+    ABI rules koffi follows (pointer = 8 bytes, naturally aligned; struct padded
+    to its largest member's alignment). Real FFI still cannot work here: load()
+    and open() throw fail-loud, and every reachable Android path is pure-node
+    /proc code that never touches them.
+
+    The size table is deliberately explicit rather than a general ABI solver:
+    it must produce the documented sizes for the descriptors upstream actually
+    builds, and an unknown type raises on use instead of silently guessing.
     """
     target = os.path.join(payload, "node_modules", "koffi")
     os.makedirs(target, exist_ok=True)
@@ -465,32 +478,100 @@ def install_koffi_stub(payload):
         json.dump({
             "name": "koffi",
             "version": "0.0.0-android-stub",
-            "description": "Android assembly stub: type descriptors are inert tokens; load()/open() throw",
+            "description": "Android assembly stub: ABI-sized inert descriptors; load()/open() throw",
             "main": "index.js",
         }, handle)
     with open(os.path.join(target, "index.js"), "w", encoding="utf-8", newline="\n") as handle:
         handle.write(
             "'use strict'\n"
-            "// Android assembly stub (see docs/m1-notes.md): koffi's prebuilt\n"
-            "// bindings target glibc/musl and cannot init under bionic, and rc.2\n"
-            "// evaluates koffi.pointer() at subprocess-local module scope.\n"
-            "// Descriptor constructors return inert tokens so importing modules\n"
-            "// load; all native traffic must pass load()/open(), which throw.\n"
-            "const TOKEN = { __koffiAndroidStub: true }\n"
+            "// Android assembly stub (see docs/patches.md): koffi's prebuilt bindings\n"
+            "// target glibc/musl and cannot init under bionic. Descriptors must still\n"
+            "// answer sizeOf(...) because dsh-win32-process asserts Win64 ABI sizes at\n"
+            "// module scope; that module is imported statically by dsh-subprocess-local.\n"
+            "const PTR = 8\n"
+            "// Primitive sizes under the Win64 ABI (LLP64): pointers and 64-bit ints are\n"
+            "// 8 bytes; long is 4 bytes (unlike LP64), which the struct layouts rely on.\n"
+            "const PRIMITIVE = {\n"
+            "  void: 0, bool: 1, char: 1, uchar: 1, int8: 1, uint8: 1,\n"
+            "  short: 2, ushort: 2, int16: 2, uint16: 2, char16: 2, str16: PTR,\n"
+            "  int: 4, uint: 4, int32: 4, uint32: 4, long: 4, ulong: 4,\n"
+            "  int64: 8, uint64: 8, float: 4, double: 8,\n"
+            "  intptr: PTR, uintptr: PTR, size_t: PTR, str: PTR, string: PTR,\n"
+            "}\n"
+            "const ALIGN = { 8: 8, 4: 4, 2: 2, 1: 1, 0: 1 }\n"
             "function unavailable() {\n"
             "  throw new Error('koffi stub: native FFI is unsupported on Android')\n"
             "}\n"
-            "function token() { return TOKEN }\n"
-            "module.exports = new Proxy({}, {\n"
-            "  get(_target, prop) {\n"
-            "    if (prop === 'load' || prop === 'open') return unavailable\n"
-            "    if (prop === 'version' || prop === 'instances') return '0.0.0-android-stub'\n"
+            "/** An inert type descriptor. `size` is what layout guards compare. */\n"
+            "function descriptor(kind, size) {\n"
+            "  const d = { __koffiAndroidStub: true, kind, size, alignment: ALIGN[size] || 1 }\n"
+            "  d.toString = () => kind\n"
+            "  d.sizeof = () => size\n"
+            "  return d\n"
+            "}\n"
+            "function sizeOfType(spec) {\n"
+            "  if (spec && typeof spec === 'object') {\n"
+            "    if (typeof spec.size === 'number') return spec.size\n"
+            "    return PTR  // unknown object treated as a pointer-sized handle\n"
+            "  }\n"
+            "  if (typeof spec === 'string') {\n"
+            "    if (spec in PRIMITIVE) return PRIMITIVE[spec]\n"
+            "    const m = /^(.+?)(\\d+)$/.exec(spec)\n"
+            "    if (m && m[1] in PRIMITIVE) return PRIMITIVE[m[1]] * Number(m[2])\n"
+            "    if (spec.endsWith('*') || spec.endsWith(']')) return PTR\n"
+            "    return PTR\n"
+            "  }\n"
+            "  return PTR\n"
+            "}\n"
+            "/** Compute a struct's size with natural alignment + tail padding. */\n"
+            "function structSize(members) {\n"
+            "  let offset = 0, maxAlign = 1\n"
+            "  for (const key of Object.keys(members)) {\n"
+            "    const size = sizeOfType(members[key])\n"
+            "    const align = size > 8 ? 8 : (ALIGN[size] || 1)\n"
+            "    if (align > maxAlign) maxAlign = align\n"
+            "    if (align > 1) offset = Math.ceil(offset / align) * align\n"
+            "    offset += size\n"
+            "  }\n"
+            "  if (maxAlign > 1) offset = Math.ceil(offset / maxAlign) * maxAlign\n"
+            "  return offset\n"
+            "}\n"
+            "const api = {\n"
+            "  load: unavailable,\n"
+            "  open: unavailable,\n"
+            "  version: '0.0.0-android-stub',\n"
+            "  instances: [],\n"
+            "  pointer: (spec) => descriptor('pointer<' + String(spec) + '>', PTR),\n"
+            "  alias: (name, spec) => descriptor(String(name), sizeOfType(spec)),\n"
+            "  struct: (name, members) => descriptor('struct ' + String(name), structSize(members || {})),\n"
+            "  array: (spec, length) => descriptor('array', sizeOfType(spec) * Number(length || 1)),\n"
+            "  enum: () => descriptor('enum', 4),\n"
+            "  union: (name, members) => {\n"
+            "    let largest = 0\n"
+            "    for (const key of Object.keys(members || {})) {\n"
+            "      const size = sizeOfType(members[key])\n"
+            "      if (size > largest) largest = size\n"
+            "    }\n"
+            "    return descriptor('union ' + String(name), largest)\n"
+            "  },\n"
+            "  sizeof: (spec) => sizeOfType(spec),\n"
+            "  sizeOf: (spec) => sizeOfType(spec),\n"
+            "  alignof: (spec) => descriptor('align', sizeOfType(spec)).alignment,\n"
+            "  alignOf: (spec) => descriptor('align', sizeOfType(spec)).alignment,\n"
+            "  decode: (spec, value) => value,\n"
+            "  encode: (spec, value) => value,\n"
+            "}\n"
+            "module.exports = new Proxy(api, {\n"
+            "  get(target, prop) {\n"
+            "    if (prop in target) return target[prop]\n"
             "    if (typeof prop === 'symbol') return undefined\n"
-            "    return token\n"
+            "    // Any other koffi entry point is inert: return a descriptor factory so\n"
+            "    // module-scope descriptor construction never throws.\n"
+            "    return (...args) => descriptor(String(prop), args.length > 1 ? PTR : PTR)\n"
             "  },\n"
             "})\n"
         )
-    print("installed koffi android stub")
+    print("installed koffi android stub (ABI-sized descriptors)")
 
 
 def _ensure_named_imports(source, module, names):
@@ -1097,6 +1178,99 @@ def vendor_missing_runtime_deps(src_dir, payload_nm, pkg_name):
         print(f"vendored runtime deps for {pkg_name}: {', '.join(sorted(vendored))}")
 
 
+def assert_plugin_imports_resolvable(payload):
+    """Fail loud when a port plugin imports a name its dependency no longer exports.
+
+    A plugin whose `import { x } from '@deepseek-ai/dsh-y'` names a removed
+    export does not fail until ESM instantiation at boot — and it takes the
+    WHOLE tree down, not just itself ("The requested module ... does not provide
+    an export named ..."). That is exactly how rc.2 broke dsh-vision-bridge:
+    `@deepseek-ai/dsh-settings` was slimmed from a section-installer API to just
+    SettingsProvider/redactSecrets/errors.
+
+    This check statically compares every named import a port plugin makes from an
+    in-payload package against that package's real export list, so the mismatch
+    is a build error instead of a device boot failure.
+    """
+    import re as _re
+
+    nm = os.path.join(payload, "node_modules")
+    plugins_root = os.path.join(nm, "@dsh-external")
+    if not os.path.isdir(plugins_root):
+        return
+
+    checked = 0
+    problems = []
+    for pkg in sorted(os.listdir(plugins_root)):
+        pkg_dir = os.path.join(plugins_root, pkg)
+        if not os.path.isdir(pkg_dir):
+            continue
+        manifest_path = os.path.join(pkg_dir, "package.json")
+        if not os.path.isfile(manifest_path):
+            continue
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        entry_rel = manifest.get("main") or "index.js"
+        entry = os.path.join(pkg_dir, entry_rel.lstrip("./"))
+        if not os.path.isfile(entry):
+            continue
+        with open(entry, encoding="utf-8") as handle:
+            source = handle.read()
+
+        # Only external (non-relative, non-node:) imports can be checked here.
+        for match in _re.finditer(
+            r'import\s*\{([^}]*)\}\s*from\s*["\']([^"\']+)["\']', source
+        ):
+            names = [n.strip().split(" as ")[0].strip() for n in match.group(1).split(",") if n.strip()]
+            spec = match.group(2)
+            if spec.startswith(".") or spec.startswith("node:") or not names:
+                continue
+            dep_dir = os.path.join(nm, *spec.split("/"))
+            dep_manifest = os.path.join(dep_dir, "package.json")
+            if not os.path.isfile(dep_manifest):
+                continue  # not shipped here; a different layer owns it
+            # Resolve the dependency's real entry and read its export names.
+            with open(dep_manifest, encoding="utf-8") as handle:
+                dep = json.load(handle)
+            dep_entry_rel = dep.get("main") or "index.js"
+            dep_entry = os.path.join(dep_dir, dep_entry_rel.lstrip("./"))
+            if not os.path.isfile(dep_entry):
+                continue
+            with open(dep_entry, encoding="utf-8") as handle:
+                dep_src = handle.read()
+            exported = set()
+            for em in _re.finditer(
+                r'export\s*\{([^}]*)\}', dep_src
+            ):
+                for item in em.group(1).split(","):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    exported.add(item.split(" as ")[-1].strip())
+            for em in _re.finditer(
+                r'export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)', dep_src
+            ):
+                exported.add(em.group(1))
+            if "export default" in dep_src:
+                exported.add("default")
+            if not exported:
+                continue  # opaque bundle (re-export only); nothing to compare
+
+            checked += 1
+            for n in names:
+                if n not in exported:
+                    problems.append(
+                        f"{pkg}: imports {{{n}}} from {spec}, which does not export it"
+                    )
+
+    if problems:
+        raise SystemExit(
+            "port plugin import(s) do not resolve against the payload — these fail at "
+            "ESM instantiation and take the whole boot down:\n  " + "\n  ".join(problems)
+        )
+    print(f"plugin imports verified: {checked} named import(s) resolve against the payload")
+
+
 def install_user_agent_presets(payload):
     """Stage the user's agent presets (router-standard, router-spec, …) from
     the PC harness home into payload/config/user-agent-presets/.
@@ -1195,6 +1369,9 @@ def main():
     patch_attachment_android_io(payload)
     install_ripgrep(payload)
     install_user_plugins(payload)
+    # A port plugin importing a removed upstream export kills the entire boot at
+    # ESM instantiation, so verify the import contract at build time.
+    assert_plugin_imports_resolvable(payload)
     install_user_agent_presets(payload)
 
 

@@ -40,11 +40,24 @@
 - id: permission
   disabled: true
 
-# Pin the browser-side directory picker: the auto resolver can reach the
-# native variant, whose Win32 dialog worker pulls koffi (FFI) — pointless and
-# broken under Android.
+# Pin the browser-side directory picker.
+#
+# rc.2 added a patch validator that rejects a row whose `name` differs from the
+# composed row's name ("patch: name mismatch for \"directory-picker\" (expected
+# "...-picker-auto", got "...-picker-browse"), skipping"). Overriding the name
+# in place therefore SILENTLY stopped working: the row silently reverted to
+# -auto, whose resolver can reach the native variant, whose Win32 dialog worker
+# pulls koffi (FFI) — pointless and broken under Android.
+#
+# The supported way to pin the interaction (per the web-app bundle's own
+# comment: "Mount -native or -browse directly in an overlay to pin the
+# interaction") is to disable the auto row and insert the variant explicitly.
 - id: directory-picker
-  name: '@deepseek-ai/dsh-host-directory-picker-browse'
+  disabled: true
+
+- insert:
+    - id: directory-picker-browse
+      name: '@deepseek-ai/dsh-host-directory-picker-browse'
 
 - insert:
     - id: bash-local

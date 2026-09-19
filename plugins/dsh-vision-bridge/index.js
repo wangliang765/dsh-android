@@ -17,7 +17,6 @@
 
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { installSettingsSection, settingsNamespace } from '@deepseek-ai/dsh-settings'
 import { analyzeImage } from './analyze.js'
 
 export { analyzeImage, DEFAULT_PROMPT, imageMediaTypeForPath } from './analyze.js'
@@ -25,9 +24,9 @@ export { analyzeImage, DEFAULT_PROMPT, imageMediaTypeForPath } from './analyze.j
 export const name = 'dsh-vision-bridge'
 export const inject = ['llm', 'tools']
 
-const NS = settingsNamespace('dsh-vision-bridge')
+const NS = 'dsh-vision-bridge'
 
-/** The plugin's Config doubles as its hot-reloadable settings-section shape. */
+/** The plugin's Config doubles as its settings-section shape. */
 export const Config = z.object({
   /** Registered provider route of the vision backend. */
   backendProvider: z.string().default('deepseek-official'),
@@ -36,6 +35,36 @@ export const Config = z.object({
   /** Baseline question used when a call does not ask anything more specific. */
   prompt: z.string().default('请描述这张图片的关键内容：画面主体、可见文字、以及与当前任务相关的任何信息。'),
 })
+
+/**
+ * Bind the plugin's config to the settings service.
+ *
+ * UPSTREAM API MOVED (rc.2): `@deepseek-ai/dsh-settings` no longer exports
+ * `installSettingsSection`/`settingsNamespace` — in rc.2 the package exposes
+ * only `SettingsProvider`, `SettingsConflictError`, `redactSecrets` and a
+ * default. A plugin that still imports the old helpers now fails at ESM
+ * instantiation ("does not provide an export named 'installSettingsSection'"),
+ * which kills the whole boot. The supported host-side idiom is
+ * `ctx.settings.register(ns, schema, { base })`, returning a scope with
+ * `get()`/`watch()`.
+ *
+ * The registration is an effect on the plugin fiber, so it is removed
+ * automatically on dispose.
+ *
+ * @param ctx - plugin context (must have `settings` injected).
+ * @param config - the row's static config, used as the composition base.
+ * @param use - receives `() => value` reading the live resolved settings.
+ */
+function bindSettings(ctx, config, use) {
+  ctx.inject(['settings'], (settingsCtx) => {
+    const scope = settingsCtx.settings.register(NS, Config, { base: config })
+    use(() => scope.get())
+    // `get()` re-reads the resolved value on every call, so nothing derived is
+    // captured here and no change hook is needed (same reasoning upstream's
+    // agent-presets documents for skipping installSection).
+    settingsCtx.effect(() => () => use(() => config), `visionBridge.settings(${NS})`)
+  })
+}
 
 /**
  * The tool's parameter spec: one entry per argument in the repository's flat
@@ -106,8 +135,5 @@ export function apply(ctx, config) {
     },
   }))
 
-  installSettingsSection(ctx, NS, Config, config, {
-    setSource: (source) => { current = source },
-    onChange() { /* facts resolve per call; nothing registration-captured */ },
-  })
+  bindSettings(ctx, config, (read) => { current = read })
 }
