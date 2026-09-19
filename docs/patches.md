@@ -10,16 +10,38 @@
 
 | # | 函数 | 目标 | 类型 | 幂等标记 | 锚点漂移时的行为 |
 |---|------|------|------|----------|------------------|
-| 1 | `disable_terminal_rows` | config/agent-presets/*.cordis.yml | 装配行禁用 | 计数式（可重复跑） | 无锚点，按 id 匹配行 |
+| 1 | `disable_terminal_rows` | **preset 根（按形状探测，见下）** | 装配行禁用 | 计数式（可重复跑） | **无 preset 文件 / 仍有启用行 → SystemExit** |
 | 2 | `install_node_pty_stub` | node-pty | 全代理抛错 stub | 整目录重写 | 无（确定性覆写） |
 | 3 | `install_native_stub` → `_install_sharp_js_shim` | sharp | **整目录替换**为 assembly/sharp-shim/ v2 | 整目录 rmtree 重写 | sharp-shim 源目录缺失 → RuntimeError |
 | 4 | `install_koffi_stub` | koffi | 哑 token stub（load/open 抛错） | 整目录重写 | 无 |
-| 5 | `patch_session_link_fallback` | @deepseek-ai/dsh-session-persistence-jsonl/lib/index.js | link→rename 行为补丁 | `"ANDROID LINK FALLBACK"` | import 行或 publish block 不匹配 → SystemExit(函数名) |
+| 5 | `patch_session_link_fallback` | @deepseek-ai/dsh-session-persistence-jsonl/lib/index.js | link→rename 行为补丁 | `"ANDROID LINK FALLBACK"` | publish block 不匹配 → SystemExit（**import 行改为容错注入**）|
 | 6 | `patch_fs_local_write_link_fallback` | @deepseek-ai/dsh-fs-local/lib/index.js（.pnpm 内定位） | link→rename 行为补丁 | 同上标记 | writeFileAtomic block 不匹配 → SystemExit |
-| 7 | `patch_attachment_webp_fallback` | @deepseek-ai/dsh-attachment-local/lib/index.js | encode()×2 异常转超限候选 | `"SHIM_NO_WEBP"` 出现即跳过 | head×2/tail×2 计数 ≠ 预期 → RuntimeError |
-| 8 | `patch_attachment_android_io` | 同上 | 三子补丁：祖先 fsync 容错 / link→rename / 清理 unlink ENOENT | 三锚点各自独立判定；全命中才打印 already | 各锚点不存在则跳过该子补丁（全部已应用 = 幂等成功）|
+| 7 | `patch_attachment_webp_fallback` | @deepseek-ai/dsh-attachment-local/lib/index.js | encode() 异常转超限候选（**双形状**）| `"SHIM_NO_WEBP"` 出现即跳过 | 两种形状都不匹配 → RuntimeError |
+| 8 | `patch_attachment_android_io` | 同上 | 三子补丁：祖先 fsync 容错 / link→rename / 清理 unlink ENOENT（**各双形状**）| 三锚点各自独立判定 | **三关切未全命中 → RuntimeError** |
 | 9 | `install_ripgrep` | @vscode/ripgrep/lib/index.js（walk 全部副本）| 平台解析重写为绝对 rgPath + 下载 musl rg 二进制 | 确定性覆写 | 无锚点断言（walk 到即覆写）|
-| 10 | `install_user_plugins` | node_modules/<plugin> | 从上游 packages/plugin/ 拷贝非闭包用户插件 | 存在即 rmtree 重拷 | 源缺失仅 WARN |
+| 10 | `install_user_plugins` | **`<repo>/plugins/*`（本项目仓库）+ `E:\code` 树外 `@dsh-external/*`** | 拷贝 + 清单注册（解析腿）+ 生成挂载行（挂载腿） | 存在即 rmtree 重拷 | **源目录缺失/包名不合规/挂载行不可解析 → SystemExit** |
+
+> 设计约定：**文本锚点补丁一律 fail-loud**（RuntimeError/SystemExit 带函数名与
+> "drifted; update …"），宁可构建失败也绝不静默产出半适配 payload。
+>
+> ⚠️ **调用方也必须检查退出码**：`rebuild-payload.ps1` 原先不检查 python/pnpm 的
+> `$LASTEXITCODE`（PowerShell 不把原生命令非零退出当终止错误），导致 androidize 的
+> fail-loud 断言触发后脚本**照样打印 `PAYLOAD REBUILD DONE` 并退出 0**，产出一份半适配
+> payload。现已统一经 `Invoke-Native` 包装器，非零退出即 `throw`。
+
+
+> **插件真源已迁出上游（2026-09-18 加固）**：原先从 `<upstream>/packages/plugin/` 取插件，
+> 而那两个插件是 fork 工作树里 **git-excluded 的未跟踪目录**——上游删掉 `packages/plugin/`
+> 后，构建既不报错也不拷贝，`android.patch.yml` 里手写的裸名行（`dsh-plugin-toggle` /
+> `dsh-vision-bridge`）在设备启动时才炸。现在：
+>
+> 1. 两个插件已 vendor 进本项目 `plugins/`，包名改为 `@dsh-external/*`（永不会与上游包名撞车）；
+> 2. 上游从"所有权链"里彻底移除；
+> 3. 挂载行改为**每个插件自己声明**（内联其 `cordis.patch.yml`），Python 不再重复写死契约；
+> 4. 端口拥有的部署关键配置（如 prompt-loader 的 `stateFile` pin）走 `PORT_ROW_OVERRIDES`
+>    合并并**断言落地**，防止内联时被静默覆盖；
+> 5. `assert_mount_rows_resolvable()` 校验每个 `@dsh-external/*` 挂载行在 payload 中可解析。
+
 
 > 设计约定：**文本锚点补丁一律 fail-loud**（RuntimeError/SystemExit 带 "drifted; update …"
 > 字样与函数名），宁可构建失败也绝不静默产出半适配 payload。
@@ -48,6 +70,48 @@
   ENOENT 把已成功的发布误报为 ATTACHMENT_WRITE_FAILED → 该 unlink 容忍 ENOENT。
 - **#9**：`process.platform === 'android'` 使 @vscode/ripgrep 找不到平台子包；
   直接把 lib/index.js 重写为指向 `/data/data/dev.dsh.spike/files/bin/rg` 的单行 stub。
+
+### 0.1.5-rc.2 升级实测（2026-09-18）：哪些漂移了、为什么
+
+从 0.1.1-rc.2（fork 基线）跳到 0.1.5-rc.2，**预检报告 5 处漂移**，全部已重推导：
+
+| 补丁 | 漂移形态 | 处理方式 |
+|---|---|---|
+| `patch_session_link_fallback` | import 行新增 `lstat`（名单变了）| **改为容错注入** `_ensure_named_imports()`：解析现有具名 import 后合并所需名，不再匹配固定串。这类"上游多导入一个符号"的漂移从此永久免疫 |
+| `patch_attachment_webp_fallback` | `encode()` 从两处内联**合并为一个 helper**，且条件从 `image/png` 改为 `image/webp` | 改为**双形状探测**：先试 rc.2 单 helper 形状，再回退旧双形状；都不匹配才 fail-loud |
+| `patch_attachment_android_io` × 3 | ①祖先 fsync 由 `while(+parent)` 变为 `for(+level)`；②发布改用 `staged.path`/`staged.sha256`；③清理改为裸 `unlink(staged.path)` | 每个关切**双形状**支持，并新增"三关切必须全命中"断言（原先部分命中会静默通过）|
+
+**未漂移（0 成本）**：`patch_fs_local_write_link_fallback` 锚点原样、`disable_terminal_rows`
+（但路径变了，见下）、stub 类、ripgrep、`permission`/`sandbox`/`bash-sandbox`/`directory-picker`
+行 id、`@deepseek-ai/dsh-bash-local` 包名。
+
+**结构性变化（非锚点类，靠预检/断言发现）**：
+
+1. **preset 布局搬家**：`payload/config/agent-presets/`（旧，构建期挂载）→
+   `node_modules/@deepseek-ai/dsh-agent-presets/presets/`（新，随包发布；`apps/cli` 用
+   `dsh.configTrees.mount: config/agent-presets` 声明，`pnpm deploy --prod` 不带 config 树）。
+   → `preset_roots()` 改为**多根探测**。这个变化**原本会让 sweep 静默禁用 0 行**
+   （node-pty 行留在启用态 → 启动崩），正是新加的 fail-loud 断言把它拦下的第一个真实案例。
+2. **native 包路径**：`native/landlock-run/packages/*` → `native/system/packages/*`。
+   → `stage_worktree.py` / `complete_peers.py` / `rebuild-payload.ps1` 全部改为**多布局探测**。
+3. **`NormalizationPolicy` 新增必填 `maxPixels`**（旧版只有 `maxDimension`/`maxBytes`）。
+   测试脚本硬编码 policy 形状 → 19 例中 10 例以 NaN 尺寸报错。→ 测试改为**从部署包导出常量派生**。
+4. **上游移除 shrink-to-fit 与 normalization 层 `IMAGE_TOO_LARGE`**：rc.2 的
+   `normalizeImage()` 取 ladder 中**最小**输出并放行，字节上限移交传输路由（`store.ts` 的准入检查仍在）。
+   → 3 条测试的期望改为与新契约一致。
+5. **`requestImageDimensions` 不再从 attachment-local 再导出**（现由 `@deepseek-ai/dsh-attachment` 提供）。
+6. **`optional: true` 的 peer 必须视为"允许缺失"**：`complete_peers.py` 原先把
+   `@vitest/*`、`sass`、`canvas`、`terser` 等 optional peer 也算失败 → 退出 1。
+   调用方原先忽略退出码所以"一直没事"；修好退出码检查后立刻暴露。现已按
+   `peerDependenciesMeta` 过滤，且**每轮重算**（fixpoint 拷贝会引入新的声明者）。
+7. **会话格式已演进到 v3**（`session-format-v0-to-v1`/`v1-to-v2`/`v2-to-v3`）：
+   跨版本升级会触发设备上历史会话的格式迁移，验收需新增"打开升级前创建的会话"一项。
+
+> **版本策略结论**：本次实测印证了"跟 rc 不跟 master"的价值——预检在
+> `dsh-v0.1.5-rc.2` 上报告**结构层 0 drift**，而 0.1.6-alpha 才引入的两处最贵的架构改动
+> （sharp 惰性加载 `createLazyRequire`、profile 解析改为声明式 fallback 表）在 rc.2 上
+> **都还不存在**。跟 rc 等于自动避开 alpha 期的重构阵痛。
+
 
 ## 二、装配层补丁（patches/android.patch.yml → 设备 .dsh/profiles/web/cordis.patch.yml）
 
@@ -100,19 +164,72 @@ PC 冒烟注意：Windows 宿主上 android.patch.yml 会让 pwsh-sandbox（win3
 
 ## 五、上游升级标准操作流程
 
-1. 上游 `git pull` 后直接跑 `scripts\rebuild-payload.ps1`（全链重建，禁止新旧混装）。
+### 5.0 先跑预检（NEW — 不要跳过）
+
+```powershell
+# 结构层（秒级，不需要构建）：目标 ref 的路径 / 行 id / 包名 / 目录深度 / engines / 会话格式
+python assembly\preflight_upstream.py --ref <目标 tag>
+
+# 锚点层（秒级，需已 deploy 的 payload）：一次性列出**全部**漂移锚点
+python assembly\preflight_upstream.py --payload assembly\payload\dsh
+```
+
+预检的价值：`androidize_payload.py` 是 fail-loud 的，但它**在第一个漂移锚点就停**，
+一轮构建只能暴露一个漂移。`preflight_upstream.py` 一次报全，且把"构建 30–60 分钟后
+才发现要改代码"变成"30 秒读报告"。退出码：0 无漂移 / 1 有漂移 / 2 致命。
+
+它也校验**挂载行可解析性**（见 §二 的孤儿行事故），并把
+`--selfcheck` 默认打开：核对预检脚本内的锚点表与 `androidize_payload.py` 是否一致，
+防止两者各自漂移。
+
+### 5.1 隔离构建源（NEW）
+
+**不要把 `$Upstream` 指向你正在用的 fork checkout**——那会切 HEAD、动工作树，
+可能打断正在运行的 DSH 实例。用独立 worktree：
+
+```powershell
+pwsh -File scripts\prep-upstream-worktree.ps1 -Ref dsh-v0.1.5-rc.2
+# → E:\code\dsh-upstream-rc（pnpm install + build:lib:host/client + build:web）
+```
+
+然后让 `rebuild-payload.ps1` 指向它（`$Upstream` 变量或 `DSH_UPSTREAM` 环境变量）。
+
+### 5.2 全链重建与锚点修复
+
+1. `scripts\rebuild-payload.ps1`（全链重建，禁止新旧混装）。
 2. 构建中途 fail-loud = 某个文本锚点漂移。报错信息含**函数名与 "drifted; update …"**：
    - 打开报错函数对应包的新版 `lib/index.js`；
    - 定位等价代码块（本文件的"根因"栏说明要保住什么行为）；
    - 更新该函数的 old/new 字符串，重跑直到全绿。
-   - 无锚点断言的补丁（stub 类/ripgrep/插件拷贝）不会 drift，无需关注。
-3. 回归门（顺序执行）：
-   - 本地：`node assembly/sharp-shim/test/gen-fixtures.js && node assembly/sharp-shim/test/run-test.mjs`
-     （19 例，直接 import **部署包**的 attachment-local，含全部补丁）；
-   - 设备热部署：`assembly/sharp-shim/deploy-v2.tgz`（python tarfile 生成：sharp 目录 +
-     att-index.js 两项）→ `run-as` 解到 files/runtime/node_modules → force-stop 重启；
-   - 真机 read_image 冒烟（JPEG+PNG 各一）→ 通过后 `build-apk.ps1` 出正式包。
-4. 幂等保证：所有补丁重复执行安全（整目录重写类天然幂等；文本类有标记/锚点判定）。
+   - 无锚点断言的补丁（stub 类/ripgrep）不会 drift，无需关注。
+
+### 5.3 回归门（顺序执行）
+
+- 本地：`node assembly/sharp-shim/test/gen-fixtures.js && node assembly/sharp-shim/test/run-test.mjs`
+  （19 例，直接 import **部署包**的 attachment-local，含全部补丁）；
+- 设备热部署：`assembly/sharp-shim/deploy-v2.tgz`（python tarfile 生成：sharp 目录 +
+  att-index.js 两项）→ `run-as` 解到 files/runtime/node_modules → force-stop 重启；
+- 真机 read_image 冒烟（JPEG+PNG 各一）→ 通过后 `build-apk.ps1` 出正式包；
+- **会话兼容（NEW）**：打开一个**升级前**创建的设备会话，确认仍可正常读取。
+  上游已引入会话格式 v0→v1→v2→v3 迁移链，跨版本升级会触发迁移。
+- 幂等保证：所有补丁重复执行安全（整目录重写类天然幂等；文本类有标记/锚点判定）。
+
+### 5.4 版本节奏建议
+
+- **跟 rc/稳定 tag，跳过 alpha。** 实测上游 27 天发 15 个 tag（约 1.8 天一个），
+  其中 alpha 之间常是纯内部重构；rc 大约每周一个。
+- **不要攒。** 升级成本对跨度是**超线性**的：攒 14 个 tag = 把所有重构叠在一起 debug。
+  每 1–2 个 tag 跟一次，常规成本 ≈ 1 小时（大部分是机器构建时间）。
+
+### 5.5 fail-loud 契约（本次加固）
+
+两个原本"静默失败"的补丁已改为构建期报错——这是设备上才炸 vs 构建时就炸的区别：
+
+| 补丁 | 原行为 | 现行为 |
+|---|---|---|
+| `disable_terminal_rows` | 打印 `disabled 0 rows` 后继续（presets 路径变了也静默通过） | 找不到任何 preset 文件、或仍存在启用的 `dsh-terminal` 行 → SystemExit |
+| `install_user_plugins` | 源目录缺失仅 `WARN`，孤儿行留给设备启动时炸 | 源目录缺失、包名不在 `@dsh-external/` 作用域、或任一挂载行在 payload 中不可解析 → SystemExit |
+
 
 ## 六、已知能力边界（fail-loud，不崩溃）
 

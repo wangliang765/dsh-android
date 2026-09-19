@@ -4,7 +4,12 @@
 
 - **上游零分叉**：`deepseek-harness` 源码一行不改，所有适配都是构建期文本补丁（锚点 fail-loud）或运行期自举。
 - **真机验收**：realme RMX3888（Android 16 / SDK 36），2026-08-26 通过 M1 端到端与 M2 工具面两轮验收。
-- **上游基线**：`@deepseek-ai/dsh-root` 0.1.0-rc.5；Node 24.18.0（termux 产物，sha256 + ELF 审计，16KB 页对齐 17/17）。
+- **上游基线**：`@deepseek-ai/dsh-root` **0.1.5-rc.2**（跟 rc/稳定 tag，跳过 alpha）；Node 24.18.0（termux 产物，sha256 + ELF 审计，16KB 页对齐 17/17）。
+
+> **版本升级策略**：上游发版极快（27 天 15 个 tag，约 1.8 天一发），其中 alpha 之间
+> 多为纯内部重构。本项目**只跟 rc/稳定 tag**，且**不攒版本**（升级成本对跨度超线性）。
+> 升级前先跑 `python assembly\preflight_upstream.py --ref <tag>` 拿漂移报告，
+> 用 `scripts\prep-upstream-worktree.ps1` 建**隔离构建源**（不碰正在使用的 checkout）。
 
 ## 仓库结构
 
@@ -18,10 +23,14 @@ docs/
   patches.md         ⭐ 补丁兼容性总账：改了什么 / 为什么 / 上游升级怎么重推导
 patches/
   android.patch.yml  装配层覆盖：bash-sandbox→bash-local 完整换栈等
+plugins/             ⭐ 端口自有插件（@dsh-external/* 作用域）——上游升级不会孤立它们
+  dsh-plugin-toggle/   浏览器热启停 loader 条目（自带 cordis.patch.yml 声明挂载契约）
+  dsh-vision-bridge/   analyze_image 工具（文本模型"长眼睛"）
 android-app/         Java 壳（FGS / WebView / BridgeServer）——仅 3 个文件
 assembly/            装配链核心：androidize_payload.py、sharp-shim、验收驱动脚本
+  preflight_upstream.py  ⭐ 升级漂移预检（秒级，构建前跑）
 runtime/             Node/bash/rg 闭包解析与 jniLibs 投放（termux 配方裁剪）
-scripts/             rebuild-payload.ps1 全链重建、build-apk.ps1 打包、probe
+scripts/             rebuild-payload.ps1 全链重建、prep-upstream-worktree.ps1 隔离构建源、build-apk.ps1 打包
 ```
 
 ## 架构
@@ -72,17 +81,33 @@ scripts/             rebuild-payload.ps1 全链重建、build-apk.ps1 打包、p
 
 ## 验证体系（全部可重跑）
 
-- **sharp-shim 19 例**（`assembly/sharp-shim/test/`）：`gen-fixtures.js` 确定性生成 10 张 fixture（渐变照片/截图/全不透明 RGBA 陷阱/透明 UI/动画 GIF/EXIF6…），`run-test.mjs` 直接 import **部署包**的 `dsh-attachment-local/lib/index.js`（含全部补丁）走生产全链路。
+- **sharp-shim 19 例**（`assembly/sharp-shim/test/`）：`gen-fixtures.js` 确定性生成 10 张 fixture（渐变照片/截图/全不透明 RGBA 陷阱/透明 UI/动画 GIF/EXIF6…），`run-test.mjs` 直接 import **部署包**的 `dsh-attachment-local/lib/index.js`（含全部补丁）走生产全链路。**19/19 通过于 0.1.5-rc.2**。
+- **升级漂移预检**：`python assembly\preflight_upstream.py --ref <tag>`（结构层：路径/行 id/包名/目录深度/engines/会话格式）+ `--payload <dir>`（一次性列出**全部**漂移锚点 + 挂载行可解析性）。退出码 0 无漂移 / 1 有漂移 / 2 致命。
 - **ELF 审计**：`runtime/tools/elfcheck.py` 静态审计全部投放二进制的 PT_LOAD 对齐（16KB 页要求）。
 - **真机冒烟**：`assembly/smoke-probe2.mjs`、`smoke-applist.mjs`、热部署单文件迭代（<1 分钟/轮）。
-- **上游升级 SOP**（docs/patches.md §五）：`rebuild-payload.ps1` 全链重建即回归门；文本锚点补丁一律 fail-loud——锚点漂移时报错带函数名，绝不静默产出半适配 payload。
+- **构建期 fail-loud 契约**：文本锚点漂移、preset 布局变化、插件源缺失、挂载行不可解析——任一发生即**构建失败**，绝不静默产出半适配 payload。
 
 ## 构建
 
 ```powershell
-# 前提：上游 checkout 可构建、pnpm、python、Android SDK(build-tools 35/platforms 36)
-pwsh -File scripts\rebuild-payload.ps1   # worktree→stage→pack→pnpm deploy→补丁→runtime.zip
-pwsh -File scripts\build-apk.ps1         # javac→d8→aapt2→zip→zipalign→apksigner → dist\dsh-debug.apk
+# 前提：pnpm、python(+pyyaml)、Android SDK(build-tools 35/platforms 36)
+
+# 1) 准备隔离的上游构建源（不碰正在使用的 checkout）
+pwsh -File scripts\prep-upstream-worktree.ps1 -Ref dsh-v0.1.5-rc.2
+#    → E:\code\dsh-upstream-rc（pnpm install + build:lib:host/client + build:web）
+
+# 2) 构建前预检（秒级）
+python assembly\preflight_upstream.py --ref dsh-v0.1.5-rc.2
+
+# 3) 全链重建 payload + runtime.zip
+pwsh -File scripts\rebuild-payload.ps1 -Upstream E:\code\dsh-upstream-rc
+
+# 4) 回归门
+node assembly\sharp-shim\test\gen-fixtures.js
+node assembly\sharp-shim\test\run-test.mjs          # 19/19
+
+# 5) 出包
+pwsh -File scripts\build-apk.ps1                     # → dist\dsh-debug.apk
 ```
 
 `androidize_payload.py` 是补丁总入口（main() 按序执行全部补丁，幂等可重跑）；debug keystore 缺失时 `build-apk.ps1` 自动 `keytool` 生成（不入库）。

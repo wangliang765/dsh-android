@@ -52,16 +52,16 @@
       config:
         timeoutMs: 60000
 
-# User plugins (dsh-vision-bridge, dsh-plugin-toggle). Their packages are
-# copied into the payload's node_modules root by androidize_payload.py's
-# install_user_plugins(), which ALSO appends their names to the dsh app
-# manifest's dependencies so the boot-time healProfilesModuleFallback pass
-# links them into $DSH_HOME/profiles/node_modules — that flat fallback is
-# what makes these bare specifiers resolvable from the profile context.
-# vision-bridge ships defaults aimed at the official DeepSeek vision model;
-# repoint backendProvider/backendModel from its settings section at runtime.
-- insert:
-    - id: dsh-plugin-toggle
-      name: dsh-plugin-toggle
-    - id: dsh-vision-bridge
-      name: dsh-vision-bridge
+# User plugins are mounted by a GENERATED fragment, not here.
+#
+# androidize_payload.install_user_plugins() emits assembly/generated/
+# user-plugins.patch.yml, which make_runtime_zip.py concatenates onto this file
+# when packing runtime.zip. Each plugin's own cordis.patch.yml is inlined
+# verbatim, so a plugin declares its own mount contract.
+#
+# Do NOT add plugin rows here. This file previously carried hand-written rows
+# for dsh-plugin-toggle and dsh-vision-bridge under their old bare names; when
+# those plugins moved to the @dsh-external/ scope the rows became unresolvable
+# and would have failed the device boot. install_user_plugins() now asserts
+# that every insert row (here and in the fragment) resolves inside the payload,
+# so a stale row fails the build instead of shipping.

@@ -1,0 +1,26 @@
+{
+  "name": "@dsh-external/dsh-vision-bridge",
+  "version": "0.1.5-rc.2",
+  "private": true,
+  "description": "DeepSeek Harness tool plugin: analyze_image sends one image file to a configured vision-capable route and returns a text conclusion, giving text-only models eyes without image blocks entering their session. Port-owned copy (dsh-android).",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "analyze.js"
+  ],
+  "keywords": [
+    "dsh-plugin"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/dsh-settings": "*",
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/schemastery": "^3.18.1"
+  }
+}

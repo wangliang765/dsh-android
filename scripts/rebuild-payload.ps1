@@ -4,16 +4,47 @@
 #
 # Steps: fresh worktree at HEAD -> copy built outputs -> stage manifests ->
 # pack tarballs -> pnpm deploy -> peer/source hoisting -> androidize -> zip.
+#
+# Usage:
+#   pwsh -File scripts\rebuild-payload.ps1
+#   pwsh -File scripts\rebuild-payload.ps1 -Upstream E:\code\dsh-upstream-rc
+#
+# Point -Upstream at an ISOLATED worktree prepared by prep-upstream-worktree.ps1
+# rather than at a checkout you are actively using: this script creates a
+# worktree of it and mutates that worktree's manifests.
+param(
+  [string]$Upstream = $(if ($env:DSH_UPSTREAM) { $env:DSH_UPSTREAM } else { 'E:\code\deepseek-harness' })
+)
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path $PSScriptRoot
-$Upstream = 'E:\code\deepseek-harness'
 $Asm = Join-Path $RepoRoot 'assembly'
 
+# Native commands do NOT honour $ErrorActionPreference: a non-zero exit from
+# python/pnpm/git must be checked explicitly or the script sails on and prints
+# success over a half-built payload. That exact gap let a failed androidize run
+# (fail-loud assertion) still produce a runtime.zip and "PAYLOAD REBUILD DONE".
+# Every native invocation goes through this wrapper.
+function Invoke-Native {
+  param(
+    [Parameter(Mandatory)][string]$What,
+    [Parameter(Mandatory)][scriptblock]$Command
+  )
+  $saved = $ErrorActionPreference
+  # Relaxed around noisy tools: PS5.1 promotes their stderr progress lines into
+  # terminating errors under 'Stop'. Exit codes are checked instead.
+  $ErrorActionPreference = 'Continue'
+  try { & $Command } finally { $ErrorActionPreference = $saved }
+  if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
+}
+
 Write-Host "== upstream state =="
+Write-Host "   source: $Upstream"
+if (-not (Test-Path $Upstream)) { throw "upstream checkout not found: $Upstream" }
 Set-Location $Upstream
-git log --oneline -1
+Invoke-Native 'git log' { git log --oneline -1 }
 $status = git status --porcelain
 if ($status) { Write-Host "NOTE: upstream dirty:"; $status | Select-Object -First 5 }
+$env:DSH_UPSTREAM = $Upstream  # androidize_payload.py reads this for plugin discovery
 
 Write-Host "== [1/7] fresh worktree at HEAD =="
 $wt = Join-Path $Asm 'worktree'
@@ -21,8 +52,7 @@ git worktree remove $wt --force 2>$null
 if (Test-Path $wt) { Remove-Item $wt -Recurse -Force }
 # NOTE: no 2>&1 here — PS5.1 promotes git's stderr progress lines into
 # terminating errors under $ErrorActionPreference='Stop'.
-git worktree add --detach --quiet $wt HEAD
-if ($LASTEXITCODE -ne 0) { throw 'worktree add failed' }
+Invoke-Native 'git worktree add' { git worktree add --detach --quiet $wt HEAD }
 
 Write-Host "== [2/7] copy build outputs (preserves mtimes) =="
 $copied = 0
@@ -46,27 +76,48 @@ foreach ($pkgDir in $targets) {
     }
   }
 }
-# landlock entry ships separately
-$llEntry = Join-Path $Upstream 'native\landlock-run\packages\entry'
-if (Test-Path "$llEntry\lib") {
-  robocopy $llEntry (Join-Path $wt 'native\landlock-run\packages\entry') /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+# The native launcher entry ships separately from the main copy loop. Its
+# parent moved between upstream versions
+# (native/landlock-run/packages/entry -> native/system/packages/entry), so try
+# each layout and copy the first that has built output.
+$llCandidates = @(
+  'native\landlock-run\packages\entry',
+  'native\system\packages\entry'
+)
+$llCopied = $false
+foreach ($llRel in $llCandidates) {
+  $llEntry = Join-Path $Upstream $llRel
+  if (Test-Path "$llEntry\lib") {
+    robocopy $llEntry (Join-Path $wt $llRel) /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+    Write-Host "   native entry: $llRel"
+    $llCopied = $true
+    break
+  }
 }
+if (-not $llCopied) { Write-Host "   native entry: none found (optional; skipped)" }
 Write-Host "copied $copied artifact trees"
 if (-not (Test-Path "$wt\apps\cli\lib\bin.js")) { throw 'worktree missing apps/cli/lib/bin.js' }
 
 Write-Host "== [3/7] stage manifests =="
-python (Join-Path $Asm 'stage_worktree.py') $wt ((Get-Content "$Upstream\package.json" -Raw | ConvertFrom-Json).version)
+Invoke-Native 'stage_worktree.py' {
+  python (Join-Path $Asm 'stage_worktree.py') $wt ((Get-Content "$Upstream\package.json" -Raw | ConvertFrom-Json).version)
+}
 
 Write-Host "== [4/7] pack tarballs =="
 Remove-Item (Join-Path $Asm 'tarballs') -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path (Join-Path $Asm 'tarballs') | Out-Null
 Set-Location $wt
-# PS5.1 + Stop preference turns pnpm's stderr progress into terminating errors;
-# relax EAP around the noisy external commands only.
-$savedEap = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-pnpm --filter ./vendor/** --filter ./packages/** --filter ./apps/** --filter ./native/landlock-run/packages/entry --recursive pack --pack-destination (Join-Path $Asm 'tarballs') 2>&1 | Select-Object -Last 2
-$ErrorActionPreference = $savedEap
+# The native launcher entry is packed when present under either known layout.
+$packFilters = @('--filter', './vendor/**', '--filter', './packages/**', '--filter', './apps/**')
+foreach ($llRel in $llCandidates) {
+  if (Test-Path (Join-Path $wt "$llRel\package.json")) {
+    $packFilters += @('--filter', ('./' + ($llRel -replace '\\', '/')))
+    break
+  }
+}
+Invoke-Native 'pnpm pack' {
+  pnpm @packFilters --recursive pack --pack-destination (Join-Path $Asm 'tarballs') 2>&1 | Select-Object -Last 2
+}
 $count = (Get-ChildItem (Join-Path $Asm 'tarballs') -Filter *.tgz).Count
 Write-Host "tarballs: $count"
 if ($count -lt 200) { throw "unexpectedly few tarballs: $count" }
@@ -76,22 +127,28 @@ $payloadParent = Join-Path $Asm 'payload'
 Remove-Item $payloadParent -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path (Join-Path $payloadParent 'dsh') | Out-Null
 Set-Location $Upstream
-$savedEap = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-pnpm --filter @deepseek-ai/dsh deploy --legacy --prod (Join-Path $payloadParent 'dsh') 2>&1 | Select-Object -Last 1
-$ErrorActionPreference = $savedEap
+Invoke-Native 'pnpm deploy' {
+  pnpm --filter @deepseek-ai/dsh deploy --legacy --prod (Join-Path $payloadParent 'dsh') 2>&1 | Select-Object -Last 1
+}
 if (-not (Test-Path (Join-Path $payloadParent 'dsh\lib\bin.js'))) { throw 'deploy missing bin.js' }
 
 Write-Host "== [6/7] complete peers + androidize =="
-python (Join-Path $Asm 'complete_peers.py') (Join-Path $payloadParent 'dsh') $Upstream
+Invoke-Native 'complete_peers.py' {
+  python (Join-Path $Asm 'complete_peers.py') (Join-Path $payloadParent 'dsh') $Upstream
+}
 '{"name":"dsh-android-payload","version":"0.0.0","private":true,"type":"module"}' |
   Set-Content (Join-Path $payloadParent 'dsh\package.json') -Encoding utf8
-python (Join-Path $Asm 'androidize_payload.py') (Join-Path $payloadParent 'dsh')
+# androidize is the patch gate: its fail-loud assertions MUST abort the build.
+Invoke-Native 'androidize_payload.py' {
+  python (Join-Path $Asm 'androidize_payload.py') (Join-Path $payloadParent 'dsh')
+}
 
 Write-Host "== [7/7] runtime.zip =="
-python (Join-Path $Asm 'make_runtime_zip.py') `
-  (Join-Path $payloadParent 'dsh') `
-  (Join-Path $RepoRoot 'assembly\assets\runtime.zip') `
-  (Join-Path $RepoRoot 'patches\android.patch.yml=android.patch.yml') `
-  (Join-Path $RepoRoot 'runtime\jniLibs\ca-cert.pem=ca-cert.pem')
+Invoke-Native 'make_runtime_zip.py' {
+  python (Join-Path $Asm 'make_runtime_zip.py') `
+    (Join-Path $payloadParent 'dsh') `
+    (Join-Path $RepoRoot 'assembly\assets\runtime.zip') `
+    (Join-Path $RepoRoot 'patches\android.patch.yml=android.patch.yml') `
+    (Join-Path $RepoRoot 'runtime\jniLibs\ca-cert.pem=ca-cert.pem')
+}
 Write-Host 'PAYLOAD REBUILD DONE'

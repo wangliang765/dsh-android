@@ -1,0 +1,14 @@
+{
+  "name": "@dsh-external/dsh-plugin-toggle",
+  "version": "0.1.5-rc.2",
+  "private": true,
+  "description": "DeepSeek Harness Web UI plugin: hot enable/disable loader entries from the browser, with persistence across restarts. Port-owned copy (dsh-android): vendored out of the upstream checkout so upstream bumps cannot orphan the loader row.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1"
+  }
+}

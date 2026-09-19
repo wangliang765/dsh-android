@@ -23,16 +23,24 @@ def discover(worktree):
         (os.path.join(worktree, "vendor"), 2),
         (os.path.join(worktree, "packages"), 3),
         (os.path.join(worktree, "apps"), 2),
+        # The native launcher lives under different parents across upstream
+        # versions; enumerate every layout we have seen.
         (os.path.join(worktree, "native", "landlock-run", "packages"), 2),
+        (os.path.join(worktree, "native", "system", "packages"), 2),
+        (os.path.join(worktree, "native", "system"), 2),
     ]
     for base, depth in scopes:
+        if not os.path.isdir(base):
+            continue
         for current, directories, files in os.walk(base):
             rel = os.path.relpath(current, base)
             if rel != "." and rel.count(os.sep) >= depth - 1:
                 directories[:] = []
             if "package.json" in files:
                 manifests.append(os.path.join(current, "package.json"))
-    return manifests
+    # Overlapping scopes (native/system and native/system/packages) can visit
+    # the same manifest twice; dedupe so pinning runs once per file.
+    return sorted(set(manifests))
 
 
 def main():

@@ -8,6 +8,7 @@ presets at boot.
 """
 import json
 import os
+import re
 import sys
 
 
@@ -32,6 +33,44 @@ def disable_terminal_rows(path):
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.writelines(out)
     return changed
+
+
+def assert_terminal_rows_disabled(payload, used_roots, disabled, presets_seen):
+    """Fail loud when the terminal-row sweep finds nothing to act on.
+
+    node-pty cannot load under bionic: leaving a terminal row enabled crashes the
+    preset roster at boot. This sweep is the only thing preventing that, so a
+    silent zero (presets moved, layout renamed, or every row pre-disabled) is
+    indistinguishable from success and must not pass as one.
+
+    The check is deliberately on the SWEEP's reach, not on a row count: a future
+    upstream that ships no terminal rows at all is fine and reports as such.
+    """
+    if not presets_seen or not used_roots:
+        searched = "\n  ".join(preset_roots(payload))
+        raise SystemExit(
+            "disable_terminal_rows found NO preset files in any known root — the payload "
+            "preset layout changed and node-pty rows would stay enabled.\n"
+            "Searched:\n  %s\n"
+            "Re-derive preset_roots() for the new layout." % searched
+        )
+    if disabled == 0:
+        # Distinguish "already patched" from "no terminal rows upstream" by
+        # re-scanning every used root for rows present but still enabled.
+        still_enabled = 0
+        for root, _count in used_roots:
+            for path in _iter_preset_files(root):
+                with open(path, encoding="utf-8") as handle:
+                    content = handle.read()
+                still_enabled += len(re.findall(r"name: '@deepseek-ai/dsh-terminal[^\n]*\n(?!\s*disabled:)", content))
+        if still_enabled:
+            raise SystemExit(
+                "disable_terminal_rows left %d enabled dsh-terminal row(s) across %d preset file(s); "
+                "the row shape drifted (indentation or key order)." % (still_enabled, presets_seen)
+            )
+        print("terminal sweep: no enabled dsh-terminal rows in this payload (upstream ships none)")
+        return
+    print(f"terminal sweep: {disabled} row(s) disabled across {presets_seen} preset file(s)")
 
 
 def install_node_pty_stub(payload):
@@ -146,14 +185,25 @@ def _install_sharp_js_shim(target):
 def patch_attachment_webp_fallback(payload):
     """Teach dsh-attachment-local to skip unencodable WebP candidates.
 
-    The shim cannot encode WebP, but attachment-local mixes .webp attempts
-    into its candidate lists ([png, ...webp] / [...webp]); one thrown
-    candidate aborts encodeFirstWithinLimit entirely instead of falling
-    through to the next format or the shrink loop. Patch both encode()
-    helpers so a SHIM_NO_WEBP* failure yields an always-oversized candidate:
-    byte comparisons treat it as "does not fit", preserving the caller's
-    normal fallback and shrink-to-fit behaviour. Real sharp output is
-    unaffected (it never throws those codes).
+    The shim cannot encode WebP, so any WebP rung of the quality ladder throws
+    SHIM_NO_WEBP*. Upstream's encodeFirstWithinLimit treats a thrown candidate
+    as fatal — it aborts the whole ladder instead of falling through to the
+    next format or the shrink loop. This patch makes a SHIM_NO_WEBP* failure
+    yield an always-oversized candidate instead: byte comparisons treat it as
+    "does not fit", preserving the caller's normal fallback and shrink-to-fit
+    behaviour. Real sharp output is unaffected (it never throws those codes).
+
+    TWO SHAPES are supported, because upstream restructured this code:
+
+    - rc.2+ : a single `encode(pipeline, mediaType, quality)` helper in
+      lib/index.js whose body is one conditional expression. One call site, so
+      one replacement.
+    - rc.1- : the same logic inlined twice as `encode()` helpers distinguished
+      by a `pipeline` / `image` local (the old `head_a` / `head_b` forms).
+
+    Detection is by shape, not by version string, so a future rename of the
+    helper does not resurrect the drift. Failure to match either shape is
+    fail-loud.
     """
     rel = os.path.join("node_modules", "@deepseek-ai", "dsh-attachment-local", "lib", "index.js")
     path = os.path.join(payload, rel)
@@ -163,6 +213,40 @@ def patch_attachment_webp_fallback(payload):
         print("attachment-local webp fallback already patched")
         return
 
+    # --- Shape B (rc.2+): single helper, single call site. -----------------
+    # Body looks like:
+    #   async function encode(pipeline, mediaType, quality) {
+    #     const { data, info } = await (mediaType === "image/webp" ? pipeline.webp({
+    #       ...
+    #     }) : pipeline.jpeg({ quality })).toBuffer({ resolveWithObject: true });
+    new_head = '\tconst { data, info } = await (mediaType === "image/webp" ? pipeline.webp({'
+    new_tail = (')).toBuffer({ resolveWithObject: true });\n'
+                '\treturn {\n'
+                '\t\tdata: new Uint8Array(data),')
+    if new_head in src and new_tail in src:
+        wrapped_head = ('\tlet data, info;\n'
+                        '\ttry {\n'
+                        '\t\t({ data, info } = await (mediaType === "image/webp" ? pipeline.webp({')
+        wrapped_tail = (')).toBuffer({ resolveWithObject: true }));\n'
+                        '\t} catch (error) {\n'
+                        '\t\tif (error && typeof error.code === "string" && error.code.indexOf("SHIM_NO_WEBP") === 0) '
+                        'return { data: { byteLength: Number.MAX_SAFE_INTEGER }, mediaType, width: 0, height: 0 };\n'
+                        '\t\tthrow error;\n'
+                        '\t}\n'
+                        '\treturn {\n'
+                        '\t\tdata: new Uint8Array(data),')
+        if src.count(new_tail) != 1:
+            raise RuntimeError(
+                "attachment-local rc.2 encode() tail appears %d times (expected 1) — re-derive this patch"
+                % src.count(new_tail)
+            )
+        src = src.replace(new_head, wrapped_head, 1).replace(new_tail, wrapped_tail, 1)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(src)
+        print("patched attachment-local encode() -> SHIM_NO_WEBP becomes oversized candidate")
+        return
+
+    # --- Shape A (pre-rc.2): two inlined helpers. --------------------------
     head_a = '\tconst { data, info } = await (mediaType === "image/png" ? pipeline.png({'
     head_b = '\tconst { data, info } = await (mediaType === "image/png" ? image.png({'
     head_new = ('\tlet data, info;\n'
@@ -181,17 +265,20 @@ def patch_attachment_webp_fallback(payload):
                 '\t\tdata: new Uint8Array(data),')
 
     count = src.count(tail_old)
-    if count != 2 or not (head_a in src and head_b in src):
-        raise RuntimeError(
-            "attachment-local encode() shape drifted: heads=%d/%d tails=%d — re-derive this patch"
-            % (src.count(head_a), src.count(head_b), count)
-        )
-    src = src.replace(head_a, head_new + 'pipeline.png({')
-    src = src.replace(head_b, head_new + 'image.png({')
-    src = src.replace(tail_old, tail_new)
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        handle.write(src)
-    print("patched attachment-local encode() x2 -> SHIM_NO_WEBP becomes oversized candidate")
+    if count == 2 and head_a in src and head_b in src:
+        src = src.replace(head_a, head_new + 'pipeline.png({')
+        src = src.replace(head_b, head_new + 'image.png({')
+        src = src.replace(tail_old, tail_new)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(src)
+        print("patched attachment-local encode() x2 (legacy shape) -> oversized candidate")
+        return
+
+    raise RuntimeError(
+        "attachment-local encode() shape drifted: no known shape matched "
+        "(rc.2 heads=%d tail=%d; legacy heads=%d/%d tails=%d) — re-derive this patch"
+        % (src.count(new_head), src.count(new_tail), src.count(head_a), src.count(head_b), count)
+    )
 
 
 def patch_attachment_android_io(payload):
@@ -216,6 +303,9 @@ def patch_attachment_android_io(payload):
 
     applied = []
 
+    # --- (1) ancestor fsync walk ------------------------------------------
+    # The walk shape survived rc.2 verbatim; only its position in the file
+    # moved (it now lives in publishStagedObject).
     walk_old = (
         '\twhile (level !== stop) {\n'
         '\t\tconst parent = dirname(level);\n'
@@ -233,7 +323,27 @@ def patch_attachment_android_io(payload):
     if walk_old in src:
         src = src.replace(walk_old, walk_new)
         applied.append("ancestor-fsync")
+    elif 'for (let level = parent; level !== stop; level = dirname(level)) {\n\t\tawait syncDirectory(level);' in src:
+        # rc.2+ form: the same ancestor walk expressed as a for-loop whose body
+        # syncs `level` itself rather than its parent.
+        loop_old = (
+            '\t\tfor (let level = parent; level !== stop; level = dirname(level)) {\n'
+            '\t\t\tawait syncDirectory(level);\n'
+        )
+        loop_new = (
+            '\t\tfor (let level = parent; level !== stop; level = dirname(level)) {\n'
+            '\t\t\t// ANDROID-IO-PATCH: ancestors above the app sandbox cannot be opened;\n'
+            '\t\t\t// treat EACCES/EPERM ancestor syncs as best-effort instead of fatal.\n'
+            '\t\t\tawait syncDirectory(level).catch((error) => {\n'
+            '\t\t\t\tif (!(error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM"))) throw error;\n'
+            '\t\t\t});\n'
+        )
+        src = src.replace(loop_old, loop_new)
+        applied.append("ancestor-fsync(rc2-loop)")
 
+    # --- (2) link(2) publish -> rename(2) fallback -------------------------
+    # Two shapes: the old inlined `temporary` local, and rc.2's
+    # `staged.path` + `staged.sha256` form inside publishStagedObject.
     link_old = (
         '\t\ttry {\n'
         '\t\t\tawait link(temporary, target);\n'
@@ -243,52 +353,94 @@ def patch_attachment_android_io(payload):
         '\t\t\tif (digest$1(new Uint8Array(await readFile(target))) !== sha256) throw new AttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");\n'
         '\t\t}\n'
     )
-    link_new = (
+    link_old_rc2 = (
         '\t\ttry {\n'
-        '\t\t\tawait link(temporary, target);\n'
+        '\t\t\tawait link(staged.path, target);\n'
         '\t\t} catch (error) {\n'
-        '\t\t\t// ANDROID-IO-PATCH: this kernel denies link(2) inside app data dirs.\n'
-        '\t\t\tconst errorCode = error instanceof Error && "code" in error ? error.code : void 0;\n'
-        '\t\t\tif (errorCode === "EEXIST") {\n'
-        '\t\t\t\tif (digest$1(new Uint8Array(await readFile(target))) !== sha256) throw new AttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");\n'
-        '\t\t\t} else if (errorCode === "EPERM" || errorCode === "EACCES" || errorCode === "EXDEV" || errorCode === "ENOSYS" || errorCode === "EINVAL") {\n'
-        '\t\t\t\ttry {\n'
-        '\t\t\t\t\tawait rename(temporary, target);\n'
-        '\t\t\t\t} catch (renameError) {\n'
-        '\t\t\t\t\tif (!(renameError instanceof Error && "code" in renameError && renameError.code === "EEXIST")) throw renameError;\n'
-        '\t\t\t\t}\n'
-        '\t\t\t\tif (digest$1(new Uint8Array(await readFile(target))) !== sha256) throw new AttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");\n'
-        '\t\t\t} else {\n'
-        '\t\t\t\tthrow error;\n'
-        '\t\t\t}\n'
+        '\t\t\t/* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */\n'
+        '\t\t\tif (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;\n'
+        '\t\t\tif (await digestFile(target) !== staged.sha256) throw new AttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");\n'
         '\t\t}\n'
     )
-    if link_old in src:
-        src = src.replace(link_old, link_new)
+
+    def build_link_new(src_expr, digest_expr):
+        return (
+            '\t\ttry {\n'
+            '\t\t\tawait link(%s, target);\n'
+            '\t\t} catch (error) {\n'
+            '\t\t\t// ANDROID-IO-PATCH: this kernel denies link(2) inside app data dirs.\n'
+            '\t\t\tconst errorCode = error instanceof Error && "code" in error ? error.code : void 0;\n'
+            '\t\t\tif (errorCode === "EEXIST") {\n'
+            '\t\t\t\tif (%s) throw new AttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");\n'
+            '\t\t\t} else if (errorCode === "EPERM" || errorCode === "EACCES" || errorCode === "EXDEV" || errorCode === "ENOSYS" || errorCode === "EINVAL") {\n'
+            '\t\t\t\ttry {\n'
+            '\t\t\t\t\tawait rename(%s, target);\n'
+            '\t\t\t\t} catch (renameError) {\n'
+            '\t\t\t\t\tif (!(renameError instanceof Error && "code" in renameError && renameError.code === "EEXIST")) throw renameError;\n'
+            '\t\t\t\t}\n'
+            '\t\t\t\tif (%s) throw new AttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");\n'
+            '\t\t\t} else {\n'
+            '\t\t\t\tthrow error;\n'
+            '\t\t\t}\n'
+            '\t\t}\n'
+        ) % (src_expr, digest_expr, src_expr, digest_expr)
+
+    old_digest = 'digest$1(new Uint8Array(await readFile(target))) !== sha256'
+    if link_old_rc2 in src:
+        src = src.replace(
+            link_old_rc2,
+            build_link_new('staged.path', 'await digestFile(target) !== staged.sha256'),
+        )
+        applied.append("link-rename(rc2)")
+    elif link_old in src:
+        src = src.replace(link_old, build_link_new('temporary', old_digest))
         applied.append("link-rename")
 
+    # --- (3) tolerate ENOENT from the post-publish staging cleanup ---------
     # The rename fallback consumes the staging file, so the unconditional
     # cleanup unlink in the success path hits ENOENT and would misreport an
-    # already-successful publish as ATTACHMENT_WRITE_FAILED. Tolerate ENOENT.
+    # already-successful publish as ATTACHMENT_WRITE_FAILED.
+    #
+    # rc.2 simplified this to a bare `await unlink(staged.path);` right after
+    # the link attempt (the old form was preceded by an objects-dir sync).
     unlink_old = (
         '\t\tawait syncDirectory(join(root, "objects"));\n'
         '\t\tawait unlink(temporary);\n'
     )
+    unlink_old_rc2 = '\t\tawait unlink(staged.path);\n'
     unlink_new = (
-        '\t\tawait syncDirectory(join(root, "objects"));\n'
         '\t\t// ANDROID-IO-PATCH: the rename fallback already consumed the staging\n'
         '\t\t// file; a missing temp object means the publish itself succeeded.\n'
-        '\t\tawait unlink(temporary).catch((cleanupError) => {\n'
+        '\t\tawait unlink(%s).catch((cleanupError) => {\n'
         '\t\t\tif (!(cleanupError instanceof Error && "code" in cleanupError && cleanupError.code === "ENOENT")) throw cleanupError;\n'
         '\t\t});\n'
     )
     if unlink_old in src:
-        src = src.replace(unlink_old, unlink_new)
+        src = src.replace(unlink_old, ('\t\tawait syncDirectory(join(root, "objects"));\n' + unlink_new) % 'temporary')
         applied.append("cleanup-unlink")
+    elif unlink_old_rc2 in src:
+        src = src.replace(unlink_old_rc2, unlink_new % 'staged.path')
+        applied.append("cleanup-unlink(rc2)")
 
     if not applied:
         print("attachment-local android io already fully patched")
         return
+
+    # (2) needs rename() imported; add it if the bundle did not already.
+    if any(a.startswith("link-rename") for a in applied):
+        src, added = _ensure_named_imports(src, "node:fs/promises", ["rename"])
+        if added:
+            print("attachment-local io: added imports %s" % ", ".join(added))
+
+    # Require the full set: a partial application means the file is in a shape
+    # this patch does not understand, which must not pass silently.
+    expected = {a.split("(")[0] for a in applied}
+    if len(expected) != 3:
+        raise RuntimeError(
+            "attachment-local io patch applied only %s (expected ancestor-fsync, "
+            "link-rename, cleanup-unlink) — re-derive this patch for the new shape"
+            % ", ".join(sorted(applied))
+        )
 
     with open(path, "w", encoding="utf-8", newline="") as handle:
         handle.write(src)
@@ -341,6 +493,38 @@ def install_koffi_stub(payload):
     print("installed koffi android stub")
 
 
+def _ensure_named_imports(source, module, names):
+    """Add `names` to an existing ESM named import from `module`.
+
+    Tolerant by design: it parses the specifier list instead of matching a
+    fixed string, so upstream adding/removing imported names (which is exactly
+    how rc.2 broke the old anchor by inserting `lstat`) no longer drifts this
+    patch. Only the *mechanism* the patch depends on is asserted: a named
+    import from `module` must exist at all.
+
+    Returns (new_source, added_names). Raises SystemExit when the module has no
+    named import to extend, because the patch cannot work without it.
+    """
+    import re as _re
+
+    pattern = _re.compile(
+        r'import\s*\{([^}]*)\}\s*from\s*["\']' + _re.escape(module) + r'["\'];'
+    )
+    match = pattern.search(source)
+    if match is None:
+        raise SystemExit(
+            "no named import from %r found; this patch needs it and cannot proceed"
+            % module
+        )
+    existing = [name.strip() for name in match.group(1).split(",") if name.strip()]
+    added = [name for name in names if name not in existing]
+    if not added:
+        return source, []
+    merged = sorted(set(existing) | set(added))
+    replacement = "import { %s } from %s;" % (", ".join(merged), match.group(0).split("from", 1)[1].strip().rstrip(";"))
+    return source[:match.start()] + replacement + source[match.end():], added
+
+
 def patch_session_link_fallback(payload):
     """Add a rename() fallback to the JSONL session publisher's link() publish.
 
@@ -358,17 +542,10 @@ def patch_session_link_fallback(payload):
     if "ANDROID LINK FALLBACK" in source:
         print("session link fallback already patched")
         return
-    if 'import { link, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, truncate } from "node:fs/promises";' not in source:
-        raise SystemExit("session-persistence-jsonl import line drifted; update patch_session_link_fallback")
-
-    source = source.replace(
-        'import { readdirSync } from "node:fs";',
-        'import { existsSync, readdirSync } from "node:fs";',
-    )
-    source = source.replace(
-        'import { link, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, truncate } from "node:fs/promises";',
-        'import { link, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, truncate } from "node:fs/promises";',
-    )
+    source, added = _ensure_named_imports(source, "node:fs/promises", ["rename"])
+    source, _ = _ensure_named_imports(source, "node:fs", ["existsSync"])
+    if added:
+        print("session: added imports %s" % ", ".join(added))
 
     original_block = (
         "\t\tlet linked = false;\n"
@@ -577,74 +754,189 @@ def discover_external_plugins():
     return sorted(found, key=lambda item: item[1])
 
 
+#: Deployment-critical row config the PORT owns, keyed by package name. A
+#: plugin may ship its own cordis.patch.yml, but these keys must be present in
+#: the emitted row regardless — they encode a property of the APK deployment,
+#: not of the plugin. Overrides are merged over whatever the plugin declares and
+#: asserted afterwards, so a plugin edit cannot silently drop them.
+#:
+#: stateFile: prompt-loader persists its preset state in $DSH_HOME. An APK
+#: update re-extracts runtime.zip over the payload tree, so a state file left
+#: inside the payload would be wiped on every upgrade.
+PORT_ROW_OVERRIDES = {
+    "@dsh-external/dsh-prompt-loader": {
+        "stateFile": "/data/data/dev.dsh.spike/files/.dsh/prompt-loader-state.json",
+    },
+}
+
+
 def external_plugin_patch_fragment(plugins):
-    """Emit the loader insert rows for discovered @dsh-external plugins.
+    """Emit the loader insert rows for every port-owned plugin.
 
     Written next to this script as generated/user-plugins.patch.yml;
     make_runtime_zip.py merges it into the android.patch.yml zip entry so the
     repo-tracked patch file never carries machine-generated rows.
-    prompt-loader's state file is pinned into $DSH_HOME so APK updates
-    (which re-extract runtime.zip over the payload tree) cannot wipe it.
+
+    Single source of truth for a row's SHAPE: the plugin's OWN
+    `cordis.patch.yml`, parsed when present. A plugin that ships an inject
+    contract (the toggle needs `loader: {await: true}` and `webServer`)
+    therefore declares its own mount, instead of the contract being duplicated
+    in Python AND in the hand-written overlay — the duplication that produced
+    the orphaned-row bug this replaces.
+
+    PORT_ROW_OVERRIDES are then merged on top (deployment-critical keys) and
+    verified present, so inlining a plugin's own file can never silently drop
+    config the APK deployment depends on.
     """
-    rows = []
-    for _dir, name in plugins:
-        row = {"id": name.split("/")[-1], "name": name}
-        if name == "@dsh-external/dsh-prompt-loader":
-            row["config"] = {
-                "stateFile": "/data/data/dev.dsh.spike/files/.dsh/prompt-loader-state.json",
-            }
-        rows.append(row)
-    lines = ["# GENERATED by androidize_payload.install_user_plugins — do not edit;",
-             "# source of truth: dirs under DSH_ANDROID_PLUGIN_ROOTS with @dsh-external/* names.",
-             "- insert:"]
-    for row in rows:
-        lines.append(f"    - id: {row['id']}")
-        lines.append(f"      name: '{row['name']}'")
-        if "config" in row:
-            lines.append("      config:")
-            for key, value in row["config"].items():
-                lines.append(f"        {key}: {value}")
+    import yaml
+
+    sections = []
+    row_count = 0
+    for pkg_dir, _short, name in plugins:
+        rows = _insert_rows_from(os.path.join(pkg_dir, "cordis.patch.yml"))
+        how = "from its cordis.patch.yml"
+        if not rows:
+            rows = [{"id": name.split("/")[-1], "name": name}]
+            how = "generated minimal row"
+
+        # Merge port-owned overrides over the plugin's declared config.
+        overrides = PORT_ROW_OVERRIDES.get(name, {})
+        for row in rows:
+            if row.get("name") != name:
+                continue
+            if overrides:
+                config = row.get("config")
+                if not isinstance(config, dict):
+                    config = {}
+                    row["config"] = config
+                config.update(overrides)
+
+        # Assert the overrides actually landed: inlining must never drop them.
+        for key, value in overrides.items():
+            if not any(
+                isinstance(row.get("config"), dict) and row["config"].get(key) == value
+                for row in rows
+            ):
+                raise SystemExit(
+                    f"port row override {key!r} missing from the emitted row for {name}; "
+                    f"the plugin's cordis.patch.yml shape defeated the merge"
+                )
+
+        sections.append((name, rows, how))
+        row_count += len(rows)
+
+    header = [
+        "# GENERATED by androidize_payload.external_plugin_patch_fragment — do not edit;",
+        "# source of truth: <repo>/plugins/* and dirs under DSH_ANDROID_PLUGIN_ROOTS",
+        "# with @dsh-external/* names. Each plugin's own cordis.patch.yml supplies the",
+        "# row, with port-owned deployment config merged on top (PORT_ROW_OVERRIDES).",
+    ]
+    body = []
+    for name, rows, how in sections:
+        body.append(f"# --- {name} ({how})")
+        body.append(yaml.safe_dump([{"insert": rows}], allow_unicode=True,
+                                   sort_keys=False, default_flow_style=False).rstrip("\n"))
+        body.append("")
     out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "generated")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, "user-plugins.patch.yml")
     with open(out_path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("\n".join(lines) + "\n")
-    print(f"wrote {out_path} ({len(rows)} insert rows)")
+        handle.write("\n".join(header) + "\n" + "\n".join(body).rstrip("\n") + "\n")
+    print(f"wrote {out_path} ({row_count} insert rows from {len(sections)} plugin(s))")
     return out_path
 
 
-def install_user_plugins(payload):
-    """Copy standalone user plugins into the payload's node_modules AND make
-    them resolvable.
+def _insert_rows_from(path):
+    """Return the list of loader rows in a plugin's cordis.patch.yml, or [].
 
-    These are workspace members under packages/plugin/ in the harness repo.
-    They produce tarballs during pack but are NOT dependencies of
-    @deepseek-ai/dsh, so pnpm deploy skips them. Copying alone is not enough
-    for the plugins to take effect: boot-time healProfilesModuleFallback()
-    symlinks every package in the @deepseek-ai/dsh dependency closure into
-    $DSH_HOME/profiles/node_modules (the flat fallback the loader resolves
-    through from the profile directory). Plugins outside that closure never
-    get links, so their loader rows cannot resolve. Fix: append each plugin
-    name to node_modules/@deepseek-ai/dsh/package.json dependencies — a
-    post-deploy manifest edit the BFS then picks up. The mounting leg lives
-    in patches/android.patch.yml (- insert rows for both plugins).
+    Parsed rather than string-sliced so nested contracts (`inject: loader:
+    {await: true}`) and port-owned config merges are handled structurally.
+    Untrusted/advanced YAML tags are not expected in a plugin's own patch file;
+    a parse failure is reported instead of silently emitting a rowless mount.
     """
-    upstream = os.environ.get("DSH_UPSTREAM", r"E:\code\deepseek-harness")
-    src_root = os.path.join(upstream, "packages", "plugin")
+    import yaml
+
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as handle:
+        try:
+            document = yaml.safe_load(handle)
+        except yaml.YAMLError as error:
+            raise SystemExit(f"cannot parse {path}: {error}")
+    if not isinstance(document, list):
+        return []
+    rows = []
+    for block in document:
+        if isinstance(block, dict) and isinstance(block.get("insert"), list):
+            rows.extend(row for row in block["insert"] if isinstance(row, dict))
+    return rows
+
+
+def install_user_plugins(payload):
+    """Copy port-owned plugins into the payload's node_modules AND make them
+    resolvable.
+
+    SOURCE OF TRUTH: <repo>/plugins/ — the port's own directory, checked into
+    the dsh-android repo. Plugins used to be sourced from
+    <upstream>/packages/plugin/, which made every upstream bump a silent
+    breakage risk: upstream deleted that directory, and the two plugins living
+    there were git-excluded (untracked) files inside the upstream worktree, so
+    neither git nor the build noticed when they changed or vanished. Sourcing
+    from the port repo removes upstream from the ownership chain entirely.
+
+    Additionally the @dsh-external/* convention is still honoured:
+    discover_external_plugins() picks up out-of-tree plugin packages from
+    DSH_ANDROID_PLUGIN_ROOTS (default E:\\code).
+
+    Copying alone is not enough for the plugins to take effect: boot-time
+    healProfilesModuleFallback() symlinks every package in the
+    @deepseek-ai/dsh dependency closure into $DSH_HOME/profiles/node_modules
+    (the flat fallback the loader resolves through from the profile
+    directory). Plugins outside that closure never get links, so their loader
+    rows cannot resolve. Fix: append each plugin name to
+    node_modules/@deepseek-ai/dsh/package.json dependencies — a post-deploy
+    manifest edit the closure walk then picks up. The mounting leg is the
+    generated `- insert:` fragment (see external_plugin_patch_fragment).
+
+    Fail-loud contract: a source directory that exists but declares an
+    unusable package name, or a copied plugin whose loader row cannot resolve,
+    aborts the build. Silent omission is what let the orphaned-row bug ship.
+    """
+    repo_plugins = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins")
+    repo_plugins = os.path.abspath(repo_plugins)
+
     sources = []
-    if os.path.isdir(src_root):
-        for name in os.listdir(src_root):
-            pkg_json = os.path.join(src_root, name, "package.json")
-            if os.path.isfile(pkg_json):
-                with open(pkg_json, encoding="utf-8") as handle:
-                    pkg_name = json.load(handle).get("name", name)
-                sources.append((os.path.join(src_root, name), name, pkg_name))
+    if os.path.isdir(repo_plugins):
+        for name in sorted(os.listdir(repo_plugins)):
+            pkg_dir = os.path.join(repo_plugins, name)
+            pkg_json = os.path.join(pkg_dir, "package.json")
+            if not os.path.isfile(pkg_json):
+                continue
+            with open(pkg_json, encoding="utf-8") as handle:
+                pkg_name = json.load(handle).get("name")
+            if not isinstance(pkg_name, str) or "/" not in pkg_name:
+                raise SystemExit(
+                    f"port plugin {name} declares unusable package name {pkg_name!r}; "
+                    f"expected a scoped name such as @dsh-external/{name}"
+                )
+            if not pkg_name.startswith("@dsh-external/"):
+                raise SystemExit(
+                    f"port plugin {name} declares {pkg_name!r}; port-owned plugins must use the "
+                    f"@dsh-external/ scope so they can never collide with an upstream package"
+                )
+            sources.append((pkg_dir, name, pkg_name))
     else:
-        print(f"WARN: user plugin source not found: {src_root}")
+        raise SystemExit(f"port plugin directory missing: {repo_plugins}")
+
     for pkg_dir, full_name in discover_external_plugins():
         sources.append((pkg_dir, full_name.split("/")[-1], full_name))
+
     if not sources:
-        return
+        raise SystemExit(
+            f"no user plugins found under {repo_plugins} or DSH_ANDROID_PLUGIN_ROOTS; "
+            f"the payload would ship an overlay whose mount rows cannot resolve"
+        )
+
     nm = os.path.join(payload, "node_modules")
     import shutil as _shutil
     copied = []
@@ -660,10 +952,9 @@ def install_user_plugins(payload):
         copied.append(pkg_name)
         print(f"copied user plugin {pkg_name} -> {dst}")
         vendor_missing_runtime_deps(src_dir, nm, pkg_name)
-    external = [(src_dir, pkg_name) for src_dir, _short, pkg_name in sources if pkg_name.startswith("@dsh-external/")]
-    external_plugin_patch_fragment(external)
-    if not copied:
-        return
+
+    # Register every copied plugin in the dsh manifest so the boot-time closure
+    # walk links them into the flat profile fallback (the resolution leg).
     app_manifest_path = os.path.join(nm, "@deepseek-ai", "dsh", "package.json")
     with open(app_manifest_path, encoding="utf-8") as handle:
         manifest = json.load(handle)
@@ -678,6 +969,90 @@ def install_user_plugins(payload):
             json.dump(manifest, handle, indent=2)
             handle.write("\n")
         print(f"registered user plugins into dsh manifest dependencies: {', '.join(sorted(copied))}")
+
+    # Mounting leg. Every copied plugin gets an insert row, and the row set is
+    # verified against the payload so an overlay pointing at a package the
+    # assembly did not actually copy fails the build instead of the device boot.
+    external = [(src_dir, _short, pkg_name) for src_dir, _short, pkg_name in sources]
+    external_plugin_patch_fragment(external)
+    assert_mount_rows_resolvable(payload)
+
+
+def assert_mount_rows_resolvable(payload):
+    """Fail loud when a PORT-OWNED overlay row names a package not in the payload.
+
+    This is the check that would have caught the orphaned
+    `dsh-plugin-toggle` / `dsh-vision-bridge` rows: the overlay mounted bare
+    names that the assembly had stopped copying, and nothing noticed until the
+    device failed to boot. Both patch layers are inspected (the generated
+    fragment and the repo-tracked hand-written overlay).
+
+    Scope: only rows naming an @dsh-external/* package are validated. Rows that
+    mount an upstream bundle package (e.g. @deepseek-ai/dsh-bash-local) are
+    fulfilled by pnpm deploy, which this function runs BEFORE in the pipeline —
+    at this point they are legitimately absent, and the upstream bundle would
+    fail loud on its own if the package were truly missing. Port-owned plugins
+    are exactly the ones whose absence used to pass silently.
+    """
+    import re as _re
+
+    patch_files = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "generated", "user-plugins.patch.yml"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "patches", "android.patch.yml"),
+    ]
+
+    def parse_rows(path):
+        rows = []
+        if not os.path.isfile(path):
+            return rows
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+        in_insert = False
+        current_id = None
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if _re.match(r"^-\s*insert:\s*$", stripped):
+                in_insert = True
+                current_id = None
+                continue
+            if _re.match(r"^-\s*\w", stripped) and not stripped.startswith("- id:"):
+                in_insert = False
+                continue
+            if not in_insert:
+                continue
+            m = _re.match(r"^-\s*id:\s*(\S+)\s*$", stripped)
+            if m:
+                current_id = m.group(1)
+                continue
+            m = _re.match(r"^name:\s*['\"]?([^'\"]+?)['\"]?\s*$", stripped)
+            if m and current_id:
+                rows.append((current_id, m.group(1)))
+                current_id = None
+        return rows
+
+    unresolved = []
+    checked = 0
+    skipped = 0
+    for path in patch_files:
+        for row_id, name in parse_rows(path):
+            if not name.startswith("@dsh-external/"):
+                skipped += 1
+                continue
+            checked += 1
+            installed = os.path.isdir(os.path.join(payload, "node_modules", *name.split("/")))
+            if not installed:
+                unresolved.append(f"{row_id} -> {name} (in {os.path.basename(path)})")
+    if unresolved:
+        raise SystemExit(
+            "android overlay mounts %d unresolvable port-plugin loader row(s) — "
+            "these would fail at boot:\n  %s\n"
+            "Either copy the package in install_user_plugins() or drop the row."
+            % (len(unresolved), "\n  ".join(unresolved))
+        )
+    print(f"mount rows verified: {checked} port-plugin row(s) resolve "
+          f"({skipped} upstream-bundle row(s) deferred to pnpm deploy)")
 
 
 def vendor_missing_runtime_deps(src_dir, payload_nm, pkg_name):
@@ -751,15 +1126,59 @@ def install_user_agent_presets(payload):
         print(f"staged {count} user agent presets -> config/user-agent-presets")
 
 
-def main():
-    payload = sys.argv[1]
-    presets_root = os.path.join(payload, "config", "agent-presets")
-    total = 0
-    for current, _dirs, files in os.walk(presets_root):
+def preset_roots(payload):
+    """Every directory that can hold shipped agent presets, in priority order.
+
+    The preset layout moved upstream (rc.2):
+
+    - OLD: the CLI mounted a config tree into the payload at
+      `config/agent-presets/` (materialized by the build, shipped in runtime.zip).
+    - NEW: presets live INSIDE the `@deepseek-ai/dsh-agent-presets` package
+      (`presets/`), and `apps/cli` declares them via `dsh.configTrees` with
+      `mount: config/agent-presets` + `path: .../presets`. A `--prod` pnpm
+      deploy excludes the CLI's config tree (`files: ["lib/*.js"]`), so the
+      payload has no `config/` at all and the package copy is authoritative.
+
+    Returning both means one sweep covers either layout, and the fail-loud
+    assertion in assert_terminal_rows_disabled() still catches the case where
+    neither exists. Also locates user presets under `config/user-agent-presets`.
+    """
+    return [
+        os.path.join(payload, "config", "agent-presets"),
+        os.path.join(payload, "config", "presets"),
+        os.path.join(payload, "node_modules", "@deepseek-ai", "dsh-agent-presets", "presets"),
+        os.path.join(payload, "node_modules", "@deepseek-ai", "dsh-agent-presets", "dist", "presets"),
+    ]
+
+
+def _iter_preset_files(root):
+    for current, _dirs, files in os.walk(root):
         for name in files:
             if name.endswith(".cordis.yml"):
-                total += disable_terminal_rows(os.path.join(current, name))
-    print(f"disabled {total} terminal rows across shipped presets")
+                yield os.path.join(current, name)
+
+
+def main():
+    payload = sys.argv[1]
+
+    # Sweep every known preset root; report which one carried the presets so a
+    # future layout move is visible in the build log rather than silent.
+    total = 0
+    presets_seen = 0
+    used_roots = []
+    for root in preset_roots(payload):
+        if not os.path.isdir(root):
+            continue
+        root_files = list(_iter_preset_files(root))
+        if not root_files:
+            continue
+        used_roots.append((root, len(root_files)))
+        presets_seen += len(root_files)
+        for path in root_files:
+            total += disable_terminal_rows(path)
+    for root, count in used_roots:
+        print(f"preset root: {root} ({count} file(s))")
+    assert_terminal_rows_disabled(payload, used_roots, total, presets_seen)
     install_node_pty_stub(payload)
     install_native_stub(payload, "sharp", "android-stub")
     # Upstream rc.2 made dsh-subprocess-local statically import koffi for its

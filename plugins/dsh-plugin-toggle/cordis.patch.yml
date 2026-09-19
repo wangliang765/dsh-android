@@ -1,0 +1,22 @@
+# dsh-plugin-toggle — port-owned profile patch layer (dsh-android).
+#
+# Vendored out of the upstream checkout: this plugin is port-owned, so its
+# loader row must resolve from the payload even when upstream restructures its
+# own package tree. The row below is the SINGLE source of truth for the mount;
+# patches/android.patch.yml no longer carries a duplicate.
+#
+# The loader intercept waits for every composed entry to settle before this
+# plugin applies, so boot-time restore of persisted disables sees the whole
+# tree. `webServer` carries the two JSON routes and the index tap.
+#
+# A local (uninstalled) checkout needs the file URL form instead of the bare
+# name, e.g. name: 'file:///E:/code/dsh-android/plugins/dsh-plugin-toggle/index.js'
+- insert:
+    - id: plugin-toggle
+      name: '@dsh-external/dsh-plugin-toggle'
+      inject:
+        loader:
+          await: true
+        webServer: true
+      config:
+        control: true

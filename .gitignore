@@ -26,6 +26,9 @@ node_modules/
 __pycache__/
 *.log
 
+# 预检/锚点测试的临时目录(可重建)
+tmp/
+
 assembly/apk-build-log.txt
 assembly/rebuild-log.txt
 

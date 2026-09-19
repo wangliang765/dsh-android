@@ -60,12 +60,17 @@ def build_index(harness_root):
     # Workspace source fallback: packages never installed anywhere (patch-only
     # entries like dsh-bash-local) resolve from their source tree, whose built
     # lib/ and dist/ artifacts ship alongside.
+    #
+    # The native launcher moved between upstream versions
+    # (native/landlock-run/packages/* -> native/system/packages/*), so probe
+    # every layout we have seen rather than pinning one.
     for relative in (
         os.path.join("packages", "*", "*"),
         os.path.join("vendor", "*", "*"),
         os.path.join("vendor", "*"),
         os.path.join("apps", "*"),
         os.path.join("native", "landlock-run", "packages", "*"),
+        os.path.join("native", "system", "packages", "*"),
     ):
         import glob
         for candidate in glob.glob(os.path.join(harness_root, relative)):
@@ -83,6 +88,32 @@ def copy_real(src, dst):
         ignore=shutil.ignore_patterns(".git", "node_modules", "*.tsbuildinfo"),
         dirs_exist_ok=True,
     )
+
+def collect_optional_peers(top_node_modules):
+    """Names any package in the tree declares as an OPTIONAL peer dependency.
+
+    Peers declared `optional: true` in peerDependenciesMeta are legitimately
+    absent (ws's bufferutil, vite's sass/less/terser, vitest's browser
+    backends, mcp-sdk's json-schema...). Treating them as failures made this
+    script exit 1 on a perfectly good payload — invisible while the caller
+    ignored exit codes, fatal now that rebuild-payload.ps1 checks them.
+
+    Recomputed on every pass: the fixpoint loop COPIES packages, and a newly
+    copied declarer (vitest in pass 1) introduces optional peers that were not
+    in the tree when the set was first built (seen in pass 2).
+    """
+    optional = set()
+    for current, _directories, files in os.walk(top_node_modules):
+        if "package.json" not in files:
+            continue
+        manifest = load_manifest(os.path.join(current, "package.json"))
+        if not manifest:
+            continue
+        for name, meta in (manifest.get("peerDependenciesMeta") or {}).items():
+            if isinstance(meta, dict) and meta.get("optional") is True:
+                optional.add(name)
+    return optional
+
 
 def main():
     payload, harness_root = sys.argv[1], sys.argv[2]
@@ -148,6 +179,7 @@ def main():
     # output, hoisted sources) declares runtime deps; materialize any that are
     # missing from the pnpm store index so bare imports always resolve.
     for _pass in range(6):
+        optional_peers = collect_optional_peers(top_node_modules)
         needed = {}
         for current, _directories, files in os.walk(top_node_modules):
             if "package.json" not in files:
@@ -159,6 +191,8 @@ def main():
                 for dep in (manifest.get(section) or {}):
                     if dep.startswith("node:"):
                         continue
+                    if section == "peerDependencies" and dep in optional_peers:
+                        continue  # absence is legitimate; declarer marked it optional
                     dst = os.path.join(top_node_modules, *dep.split("/"))
                     if not os.path.isfile(os.path.join(dst, "package.json")) and dep not in needed:
                         needed[dep] = index.get(dep)
@@ -173,9 +207,12 @@ def main():
         if copied == 0:
             break
 
-    print(f"peers satisfied this pass; unresolved: {missing or 'none'}")
     if missing:
+        # Unresolved REQUIRED dependency: a bare import would fail at runtime.
+        print(f"peers satisfied this pass; UNRESOLVED REQUIRED deps: {missing}")
         sys.exit(1)
+    print("peers satisfied this pass "
+          f"({len(optional_peers)} optional peer name(s) honoured as absent-when-missing)")
 
 
 if __name__ == "__main__":
