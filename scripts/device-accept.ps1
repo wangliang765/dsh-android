@@ -44,27 +44,71 @@ if (-not $SkipInstall) {
 Step 'launch app (foreground service boots the runtime)'
 & $Adb shell am force-stop dev.dsh.spike | Out-Null
 Start-Sleep -Seconds 2
-& $Adb shell monkey -p dev.dsh.spike -c android.intent.category.LAUNCHER 1 2>&1 | Select-Object -Last 1
+# MainActivity only starts the runtime when an API key is present: with none
+# stored it shows the key prompt and RETURNS before startRuntime(). A fresh
+# install (or `pm clear`) therefore never boots headlessly. Pass one via the
+# intent extra the activity already understands.
+$key = if ($env:DSH_PROBE_API_KEY) { $env:DSH_PROBE_API_KEY } else { 'sk-probe-not-a-real-key' }
+& $Adb shell am start -n dev.dsh.spike/.MainActivity --es api_key $key 2>&1 | Select-Object -First 1
 
-Step 'wait for the web server ready line'
+Step 'wait for the runtime ready line (first run extracts ~1.4 GB)'
 $ready = $false
-for ($i = 0; $i -lt 40; $i++) {
-  Start-Sleep -Seconds 3
-  $log = & $Adb logcat -d -s DshService:* DshRuntime:* 2>&1 | Out-String
-  if ($log -match 'dsh web: http') { $ready = $true; break }
-  $tail = ($log -split "`n" | Select-Object -Last 1)
-  Write-Host "   ... ${i}: $tail"
+for ($i = 0; $i -lt 80; $i++) {
+  Start-Sleep -Seconds 5
+  # The runtime's stdout is forwarded to logcat under the dsh-spike tag.
+  $log = & $Adb logcat -d -s dsh-spike:* 2>&1 | Out-String
+  if ($log -match 'READY http') {
+    $ready = $true
+    $readyLine = ($log -split "`n" | Select-String 'READY http' | Select-Object -Last 1)
+    Write-Host "   $($readyLine -replace '.*dsh-spike: ', '')"
+    break
+  }
+  $mb = (& $Adb shell "run-as dev.dsh.spike du -sm files/runtime 2>/dev/null" 2>&1 | Out-String).Trim()
+  Write-Host "   ... ${i}: runtime=$mb"
 }
 if (-not $ready) {
-  Write-Host '!! no ready line; dumping recent logcat'
-  & $Adb logcat -d -t 200 2>&1 | Select-String -Pattern 'dsh|node|ERROR|FATAL' | Select-Object -Last 40
+  Write-Host '!! no ready line; recent runtime output:'
+  & $Adb logcat -d -s dsh-spike:* 2>&1 | Select-Object -Last 40
   throw 'runtime did not reach its ready line'
 }
-Write-Host '   ready line seen'
 
-Step 'GUI reachable from the device itself'
-$probe = & $Adb shell "run-as dev.dsh.spike sh -c 'command -v curl >/dev/null 2>&1 && curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$Port/ || echo nocurl'" 2>&1
-Write-Host "   HTTP status (or nocurl): $probe"
+Step 'node process + GUI over adb forward'
+& $Adb shell ps -A 2>&1 | Select-String 'libnode_dsh' | ForEach-Object { Write-Host "   $_" }
+& $Adb forward tcp:18080 tcp:3080 | Out-Null
+# The GUI enforces its auth token for every request, including `/`. Re-read the
+# URL from the CURRENT run's log rather than the captured loop output: a
+# force-stop/restart mints a new token, and a stale one only shows up as a
+# confusing 401 on the first path.
+$logNow = & $Adb logcat -d -s dsh-spike:* 2>&1 | Out-String
+$urlLine = ($logNow -split "`n" | Select-String 'dsh web: http' | Select-Object -Last 1).ToString()
+$token = ''
+if ($urlLine -match 'token=([\w\-]+)') { $token = $Matches[1] }
+Write-Host "   token: $(if ($token) { $token.Substring(0, 8) + '…' } else { '(NOT FOUND)' })"
+foreach ($path in '/', '/dsh-plugin-toggle/list') {
+  try {
+    $uri = if ($token) { "http://127.0.0.1:18080${path}?token=$token" } else { "http://127.0.0.1:18080$path" }
+    $r = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 25
+    Write-Host ("   {0,-28} -> {1} ({2} bytes)" -f $path, $r.StatusCode, $r.Content.Length)
+  } catch {
+    Write-Host ("   {0,-28} -> FAILED: {1}" -f $path, ($_.Exception.Message -replace '\s+', ' '))
+  }
+}
+
+Step 'Android Bridge (tool surface)'
+& $Adb forward tcp:18081 tcp:3081 | Out-Null
+foreach ($rt in '/health', '/app/list') {
+  try {
+    $r = Invoke-WebRequest -Uri "http://127.0.0.1:18081$rt" -Method POST -Body '{}' -ContentType 'application/json' -UseBasicParsing -TimeoutSec 25
+    if ($rt -eq '/health') {
+      Write-Host "   /health  -> $($r.StatusCode) $($r.Content)"
+    } else {
+      $j = $r.Content | ConvertFrom-Json
+      Write-Host "   /app/list -> $($r.StatusCode) count=$($j.apps.Count)"
+    }
+  } catch {
+    Write-Host "   $rt -> FAILED: $($_.Exception.Message)"
+  }
+}
 
 Step 'plugin + patch state inside the deployed payload'
 # These are the checks that catch the three rc.2 regressions this round fixed.
