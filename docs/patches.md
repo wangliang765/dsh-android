@@ -136,6 +136,20 @@
 > 唯一能提前发现上面三类问题的手段。注意 PC 上需临时禁掉 win32 专属的 `pwsh-sandbox` 行
 > （设备上不存在该行）。
 
+#### 会话格式兼容性（静态结论：可迁移）
+
+上游 rc.2 的 `session-format-catalog/generated.ts` 声明
+`currentVersion: 3`，并注册了完整迁移链
+`migrations: [sessionFormatV0ToV1, sessionFormatV1ToV2, sessionFormatV2ToV3]`。
+
+旧移植版（基线 097b87f）**没有** `session-format*` 包（无格式版本概念），但它写出的会话
+头部本身就含 `version` / `id` / `createdAt`（见 `core/session` 的 `SessionHeader`），
+而 rc.2 的 v0 codec 要求 `PHYSICAL_HEADER_REQUIRED = ['type','version','id','createdAt',
+'delegationDepth']`。**旧会话因此落在 v0 且能被识别**，可沿 v0→v1→v2→v3 迁移。
+
+结论：会话兼容在结构上成立；真机验收仍需实测一次（迁移是运行期行为，
+且以设备的真实历史会话为准）。
+
 > **版本策略结论**：本次实测印证了"跟 rc 不跟 master"的价值——预检在
 > `dsh-v0.1.5-rc.2` 上报告**结构层 0 drift**，而 0.1.6-alpha 才引入的两处最贵的架构改动
 > （sharp 惰性加载 `createLazyRequire`、profile 解析改为声明式 fallback 表）在 rc.2 上
@@ -248,7 +262,9 @@ pwsh -File scripts\prep-upstream-worktree.ps1 -Ref dsh-v0.1.5-rc.2
   att-index.js 两项）→ `run-as` 解到 files/runtime/node_modules → force-stop 重启；
 - 真机 read_image 冒烟（JPEG+PNG 各一）→ 通过后 `build-apk.ps1` 出正式包；
 - **会话兼容（NEW）**：打开一个**升级前**创建的设备会话，确认仍可正常读取。
-  上游已引入会话格式 v0→v1→v2→v3 迁移链，跨版本升级会触发迁移。
+  上游已引入会话格式 v0→v1→v2→v3 迁移链（rc.2 的 `currentVersion: 3`），
+  旧移植版会话落在 v0 且可被识别（见 §0 末的静态结论），跨版本升级会触发迁移。
+  **注意：模拟器/仿真环境无法替代这一步**——它需要真实的升级前历史会话。
 - 幂等保证：所有补丁重复执行安全（整目录重写类天然幂等；文本类有标记/锚点判定）。
 
 ### 5.4 版本节奏建议
