@@ -21,11 +21,9 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
@@ -49,6 +47,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // Debug-build aid: expose the WebView to `chrome://inspect` so the GUI
+        // can be driven and diagnosed from a PC over CDP (adb forward to the
+        // devtools socket). Harmless while this build stays debug-signed.
+        WebView.setWebContentsDebuggingEnabled(true);
 
         status = new TextView(this);
         status.setTextIsSelectable(true);
@@ -310,41 +313,25 @@ public class MainActivity extends Activity {
         webView = new WebView(this);
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
-        webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                injectMobileOverrides(view);
-            }
-        });
+        // An EXPLICIT client is required, even an empty one. 0.2.x answers the
+        // token URL with a server 303 to ./ plus an auth cookie; observed on a
+        // client-less WebView, that redirect is never followed in-view and the
+        // view stays at about:blank (white screen). The empty client answers
+        // shouldOverrideUrlLoading with "load it here".
+        webView.setWebViewClient(new WebViewClient());
         return webView;
     }
 
-    /**
-     * Idempotently injects the res/raw mobile CSS overrides into the page head.
-     * A style tag survives SPA re-renders, and onPageFinished fires again on
-     * every real navigation, so one guard-by-id check covers both paths. The
-     * overrides live entirely in this app (docs/m1-notes.md): upstream web
-     * bundles stay untouched, so following upstream releases needs no merge.
-     */
-    private void injectMobileOverrides(WebView view) {
-        try {
-            BufferedReader reader = new BufferedReader(new InputStreamReader(
-                getResources().openRawResource(R.raw.mobile_overrides), "UTF-8"));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line).append('\n');
-            }
-            reader.close();
-            String js = "(function(){if(document.getElementById('dsh-mobile-overrides'))return;"
-                + "var s=document.createElement('style');s.id='dsh-mobile-overrides';"
-                + "s.textContent=" + org.json.JSONObject.quote(sb.toString()) + ";"
-                + "document.head.appendChild(s);})()";
-            view.evaluateJavascript(js, null);
-        } catch (Exception e) {
-            Log.w(TAG, "mobile overrides injection failed", e);
-        }
-    }
+    // NOTE: the res/raw mobile_overrides.css overlay (0.1.5-era settings-dialog
+    // narrow-screen adaptation) was retired with the 0.2.x upgrade. Upstream
+    // 0.2.x ships its own sub-768px layout for the settings dialog (horizontal
+    // section strip), and the old overlay's `nav > div:first-child { display:
+    // none }` rule — written to hide the OLD dialog's in-nav title — matched
+    // the NEW dialog's section LIST (the nav's first child) and hid every
+    // settings section but 通用设置. Do not reintroduce app-side GUI overrides
+    // keyed to upstream DOM shape without re-checking them per upgrade; the
+    // CDP probe (scripts/cdp-eval.mjs over the WebView devtools socket) is the
+    // way to validate them.
 
     static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences("dsh", Context.MODE_PRIVATE);
