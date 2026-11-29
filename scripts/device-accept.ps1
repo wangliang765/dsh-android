@@ -116,7 +116,10 @@ $checks = @{
   'koffi stub is the ABI-sized generation' = "grep -c structSize files/runtime/node_modules/koffi/index.js"
   'vision-bridge uses settings.register (not the removed helper)' = "grep -c installSettingsSection files/runtime/node_modules/@dsh-external/dsh-vision-bridge/index.js"
   'directory-picker is pinned to browse' = "grep -c 'directory-picker-browse' files/.dsh/profiles/web/cordis.patch.yml"
-  'terminal row disabled in presets' = "grep -rc 'android: node-pty' files/runtime/node_modules/@deepseek-ai/dsh-agent-presets/presets"
+  # 0.2.x moved shipped preset compositions into the web-app bundle's
+  # presets/*.patch.yml (the dsh-agent-presets package is gone).
+  'terminal row disabled in presets' = "grep -rc 'android: pty allocation\|android: node-pty' files/runtime/node_modules/@deepseek-ai/dsh-web-app/presets"
+  'launcher manifest keeps its dependency closure (0.2.x BFS root)' = "grep -c '@dsh-external/dsh-plugin-toggle' files/runtime/package.json"
 }
 foreach ($k in $checks.Keys) {
   $out = & $Adb shell "run-as dev.dsh.spike sh -c `"$($checks[$k])`"" 2>&1

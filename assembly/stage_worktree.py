@@ -63,6 +63,15 @@ def main():
         changed = False
         if data.pop("private", None) is not None:
             changed = True
+        # 0.2.x gave apps/cli a `prepack` (stage-dsh-docs.ts) that needs tsx
+        # from the workspace node_modules. The staged worktree deliberately
+        # installs nothing, so pack lifecycles can never run here; the real
+        # payload comes from `pnpm deploy`, which copies workspace packages
+        # without pack lifecycles. Strip them so `pnpm pack` cannot fail.
+        for script in ("prepack", "postpack"):
+            scripts = data.get("scripts")
+            if isinstance(scripts, dict) and scripts.pop(script, None) is not None:
+                changed = True
         for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
             deps = data.get(section)
             if not isinstance(deps, dict):

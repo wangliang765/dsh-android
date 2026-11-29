@@ -36,7 +36,21 @@ public class DshService extends Service {
     /** Shared by the FGS notification and model-posted bridge notifications. */
     static final String CHANNEL_ID = "dsh";
     private static final int NOTIFICATION_ID = 42;
-    private static final Pattern READY = Pattern.compile("dsh web: (http://127\\.0\\.0\\.1:\\d+)");
+    /**
+     * Ready line emitted by `dsh web` once the server binds.
+     *
+     * The WHOLE URL must be captured, query string included. Upstream rc.2
+     * began printing an auth token as `...:3080/?token=<secret>`, and the
+     * WebView is rejected with 401 when it loads the URL without it. The
+     * previous pattern stopped at the port (`http://127\.0\.0\.1:\d+`), which
+     * silently dropped `/?token=...` — the GUI then showed only
+     * "dsh web authentication required; reopen the URL printed by dsh web".
+     *
+     * `\S+` (not `\d+`) mirrors upstream's own test regex
+     * (`apps/cli/tests/github-webhook-real.e2e.ts`: /dsh web: (http:\/\/[^\s]+)/u),
+     * so a future change to the printed query cannot break this again.
+     */
+    private static final Pattern READY = Pattern.compile("dsh web: (http://127\\.0\\.0\\.1:\\d+\\S*)");
     private static final Pattern PORT = Pattern.compile("--port (\\d+)");
 
     /** Ready URL once the server binds; null until then. Written by the reader thread. */
@@ -123,7 +137,7 @@ public class DshService extends Service {
 
     private void run() {
         try {
-            File filesDir = getFilesDir();
+            File filesDir = canonicalFilesDir();
             File runtimeDir = new File(filesDir, "runtime");
             extractAssets(runtimeDir);
             bridgePhoneStorage(filesDir);
@@ -133,7 +147,15 @@ public class DshService extends Service {
             argv.add(new File(getApplicationInfo().nativeLibraryDir, "libnode_dsh.so").getAbsolutePath());
             // The post-boot watch-only HMR mount requires loader internals access.
             argv.add("--expose-internals");
-            argv.add(new File(runtimeDir, "node_modules/@deepseek-ai/dsh/lib/bin.js").getAbsolutePath());
+            // Launch the deploy's LAUNCHER copy (runtime/lib/bin.js), not the
+            // inner node_modules copy: the 0.2.x runtime resolution roots its
+            // installation-scope dependency walk at `bin.js -> ../package.json`,
+            // and the port plugins are registered in the launcher manifest
+            // (payload root). The inner bin.js anchors at the inner manifest,
+            // whose dependency graph never visits @dsh-external/* — every port
+            // plugin row then fails at import with ERR_MODULE_NOT_FOUND. This
+            // is the same entry the PC smoke (`payload/dsh/lib/bin.js`) uses.
+            argv.add(new File(runtimeDir, "lib/bin.js").getAbsolutePath());
             argv.add("web");
             argv.add("--host");
             argv.add("127.0.0.1");
@@ -208,7 +230,20 @@ public class DshService extends Service {
             return;
         }
         appendTail("extracting runtime payload...");
+        // The zip stores files under their payload paths, and 0.2.x deploys ship
+        // packages whose realpath-deduped entries only exist under nested paths.
+        // Extracting over a stale tree silently keeps old-only files (seen live:
+        // an old @deepseek-ai/cosmokit shadowed the new one and boot died with
+        // "does not provide an export named 'updateVolatile'"). Same rule as
+        // rebuild-payload.ps1: never mix payload halves across versions.
+        deleteContents(runtimeDir);
+        appendTail("stale runtime cleared");
         unzip(getAssets().open("runtime.zip"), runtimeDir);
+        // pnpm's isolated layout ships as real files + a links.txt manifest
+        // (see make_runtime_zip.py): junctions become POSIX symlinks so on-device
+        // resolution matches the PC payload exactly, including per-consumer
+        // dependency versions inside the .pnpm virtual store.
+        createRuntimeLinks(runtimeDir);
         // runtime.zip carries the patch overlay and CA bundle at its root next
         // to the node_modules tree; deploy each to its runtime location.
         File profileLayer = new File(new File(getFilesDir(), ".dsh/profiles/web"), "cordis.patch.yml");
@@ -412,5 +447,76 @@ public class DshService extends Service {
         try (FileOutputStream output = new FileOutputStream(file)) {
             output.write(content.getBytes("UTF-8"));
         }
+    }
+
+    /**
+     * The files dir in its canonical (realpath) form. On multi-user Android,
+     * {@link android.content.Context#getFilesDir} returns
+     * `/data/user/0/<pkg>/files` while Node's realpath resolves the same
+     * location to `/data/data/<pkg>/files` — and app-boot's interception router
+     * matches the profile directory against the resolution's package paths by
+     * STRING PREFIX. Mixed path forms (loader URLs in /data/user/0 form,
+     * resolution entries realpath'd to /data/data) never prefix-match, every
+     * port-plugin import falls through to Node's default resolution and dies
+     * with ERR_MODULE_NOT_FOUND. One canonical form everywhere avoids that.
+     */
+    private File canonicalFilesDir() throws Exception {
+        return getFilesDir().getCanonicalFile();
+    }
+
+    /** Deletes every child of dir (dir itself stays); files first, then dirs. */
+    private static void deleteContents(File dir) throws Exception {
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isDirectory()) deleteContents(child);
+            if (!child.delete() && child.exists()) {
+                throw new IllegalStateException("cannot delete stale runtime file: " + child);
+            }
+        }
+    }
+
+    /**
+     * Recreates the payload's symlinks from the links.txt manifest the zip
+     * carries. Every line is `LINK\t<link-path>\t<target-entry-path>` with
+     * payload-relative forward-slash paths; targets are resolved inside the
+     * runtime dir (never outside it). Node resolves symlinks with the same
+     * realpath semantics the PC payload relies on.
+     */
+    private static void createRuntimeLinks(File runtimeDir) throws Exception {
+        File manifest = new File(runtimeDir, "links.txt");
+        if (!manifest.isFile()) {
+            throw new IllegalStateException("runtime.zip missing links.txt (layout drift)");
+        }
+        java.nio.file.Path root = runtimeDir.toPath().toRealPath();
+        int created = 0;
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(manifest), "UTF-8"))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isEmpty()) continue;
+                String[] parts = line.split("\t");
+                if (parts.length != 3 || !parts[0].equals("LINK")) {
+                    throw new IllegalStateException("malformed links.txt line: " + line);
+                }
+                java.nio.file.Path link = root.resolve(parts[1]).normalize();
+                java.nio.file.Path target = root.resolve(parts[2]).normalize();
+                if (!link.startsWith(root) || !target.startsWith(root)) {
+                    throw new SecurityException("links.txt entry escapes runtime dir: " + line);
+                }
+                java.nio.file.Files.createDirectories(link.getParent());
+                try {
+                    java.nio.file.Files.delete(link);
+                } catch (java.nio.file.NoSuchFileException ignored) {
+                    // Fresh extraction: the link path does not exist yet.
+                }
+                java.nio.file.Files.createSymbolicLink(link, target);
+                created++;
+            }
+        }
+        if (!manifest.delete()) {
+            throw new IllegalStateException("cannot delete links.txt manifest");
+        }
+        Log.i(TAG, "runtime links recreated: " + created);
     }
 }

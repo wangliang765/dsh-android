@@ -80,6 +80,20 @@ def build_index(harness_root):
     return index
 
 
+#: Directory names that mark a DOCUMENTATION tree inside an installed package:
+#: manifests below them are example projects, never install roots on device,
+#: and their dependencies are legitimately absent from the install. Treating
+#: those deps as REQUIRED made the fixpoint loop fail on
+#: @earendil-works/pi-coding-agent's examples/extensions/* (0.2.x).
+EXAMPLE_DIR_NAMES = frozenset({"examples", "example", "samples", "templates", "fixtures"})
+
+
+def is_vendored_example(manifest_dir, top_node_modules):
+    """True when manifest_dir sits inside an installed package's example tree."""
+    rel = os.path.relpath(manifest_dir, top_node_modules)
+    return any(part.lower() in EXAMPLE_DIR_NAMES for part in rel.split(os.sep)[:-1])
+
+
 def copy_real(src, dst):
     # NOTE: do NOT ignore "src" — shipped JS packages legitimately keep runtime
     # code under src/ (koffi ships src/koffi/index.js).
@@ -123,6 +137,8 @@ def main():
     pending = {}
     for current, _directories, files in os.walk(top_node_modules):
         if "package.json" not in files:
+            continue
+        if is_vendored_example(current, top_node_modules):
             continue
         manifest = load_manifest(os.path.join(current, "package.json"))
         if not manifest:
@@ -183,6 +199,8 @@ def main():
         needed = {}
         for current, _directories, files in os.walk(top_node_modules):
             if "package.json" not in files:
+                continue
+            if is_vendored_example(current, top_node_modules):
                 continue
             manifest = load_manifest(os.path.join(current, "package.json"))
             if not manifest:

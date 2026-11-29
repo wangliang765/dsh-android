@@ -40,6 +40,14 @@
 - id: permission
   disabled: true
 
+# 0.2.x: the PTC tool-calling runtime mounts only against the sandbox service
+# (the same kernel-runner seam Android has no implementation for). Its
+# consumers (workflow-ptc, tool-executor-ptc) are upstream-disabled in the web
+# bundle, so leaving the row mounted only produces a permanent
+# "waiting for service: sandbox" pending entry at boot.
+- id: ptc-runtime
+  disabled: true
+
 # Pin the browser-side directory picker.
 #
 # rc.2 added a patch validator that rejects a row whose `name` differs from the

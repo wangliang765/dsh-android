@@ -532,7 +532,22 @@ class SharpShim {
       } else if (fit === 'fill') {
         target = { w: ro.width ?? width, h: ro.height ?? height };
       } else if (fit === 'cover') {
-        // Scale to cover then centre-crop (not exercised by current callers).
+        // One-dimensional resize (only width OR height given): sharp scales
+        // uniformly and DERIVES the missing axis from the source aspect ratio
+        // (round half away from zero). Upstream 0.2.x request-image relies on
+        // exactly this ("resize by the source long edge only, so the encoder
+        // derives the short edge as the route predicts"), so the derivation
+        // must match its Math.round prediction or verification fails.
+        if ((ro.width === undefined) !== (ro.height === undefined)) {
+          let scale = ro.width !== undefined ? ro.width / width : ro.height / height;
+          if (ro.withoutEnlargement) scale = Math.min(scale, 1);
+          const sw = Math.max(1, Math.round(width * scale));
+          const sh = Math.max(1, Math.round(height * scale));
+          const uniform = resampleRGBA(data, width, height, sw, sh, ro.kernel === 'nearest');
+          return { data: uniform, width: sw, height: sh, channels: 4 };
+        }
+        // Both dimensions: scale to cover then centre-crop (not exercised by
+        // current callers).
         let scale = Math.max((ro.width ?? width) / width, (ro.height ?? height) / height);
         if (ro.withoutEnlargement) scale = Math.min(scale, 1);
         const sw = Math.max(1, Math.round(width * scale));

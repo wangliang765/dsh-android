@@ -3,8 +3,8 @@
 把 [DeepSeek Harness](https://github.com/deepseek-ai)（`@deepseek-ai/dsh`，Node 24 + TypeScript 的 AI agent 运行时）移植为**独立安卓 APK**：Node 运行时、agent 循环、Web GUI 全部在手机本地运行，工具调用（bash / 文件读写 / 网络检索 / 图像理解）在本机真实执行，并通过 loopback Bridge 把系统能力（通知、剪贴板、分享、SAF、设备操控）以 DSH 工具面暴露给模型。
 
 - **上游零分叉**：`deepseek-harness` 源码一行不改，所有适配都是构建期文本补丁（锚点 fail-loud）或运行期自举。
-- **真机验收**：realme RMX3888（Android 16 / SDK 36），2026-08-26 通过 M1 端到端与 M2 工具面两轮验收。
-- **上游基线**：`@deepseek-ai/dsh-root` **0.1.5-rc.2**（跟 rc/稳定 tag，跳过 alpha）；Node 24.18.0（termux 产物，sha256 + ELF 审计，16KB 页对齐 17/17）。
+- **真机验收**：realme RMX3888（Android 16 / SDK 36），2026-08-26 通过 M1 端到端与 M2 工具面两轮验收；小米 14（HyperOS），2026-11-29 通过 0.2.2-rc.5 升级验收（启动、插件挂载、overlay、路由）。
+- **上游基线**：`@deepseek-ai/dsh-root` **0.2.2-rc.5**（跟 rc/稳定 tag，跳过 alpha）；Node 24.18.0（termux 产物，sha256 + ELF 审计，16KB 页对齐 17/17）。
 
 > **版本升级策略**：上游发版极快（27 天 15 个 tag，约 1.8 天一发），其中 alpha 之间
 > 多为纯内部重构。本项目**只跟 rc/稳定 tag**，且**不攒版本**（升级成本对跨度超线性）。
@@ -81,11 +81,12 @@ scripts/             rebuild-payload.ps1 全链重建、prep-upstream-worktree.p
 
 ## 验证体系（全部可重跑）
 
-- **sharp-shim 19 例**（`assembly/sharp-shim/test/`）：`gen-fixtures.js` 确定性生成 10 张 fixture（渐变照片/截图/全不透明 RGBA 陷阱/透明 UI/动画 GIF/EXIF6…），`run-test.mjs` 直接 import **部署包**的 `dsh-attachment-local/lib/index.js`（含全部补丁）走生产全链路。**19/19 通过于 0.1.5-rc.2**。
-- **PC 启动冒烟**：`node assembly/loader-dump.mjs`，以及直接跑部署包的
-  `bin.js --profile web [--dump-config]`。设备无法常连，PC 上跑**同一棵组合树**是发现
+- **sharp-shim 19 例**（`assembly/sharp-shim/test/`）：`gen-fixtures.js` 确定性生成 10 张 fixture（渐变照片/截图/全不透明 RGBA 陷阱/透明 UI/动画 GIF/EXIF6…），`run-test.mjs` 直接 import **部署包**的 `dsh-attachment-local/lib/index.js`（含全部补丁）走生产全链路。**19/19 通过于 0.2.2-rc.5**。
+- **PC 启动冒烟**：`node assembly/loader-dump.mjs`（驱真实 CLI `--dump-config`，断言
+  overlay 组合、端口插件挂载、bundle 零跳过），以及直接跑部署包的
+  `bin.js web --host 127.0.0.1 --port <N>` 启动到就绪。设备无法常连，PC 上跑**同一棵组合树**是发现
   "patch 行被静默跳过""ESM 导入不存在""模块级 ABI 断言"这三类问题的唯一手段。
-  实测启动到就绪 + `/` 与插件路由均 200。
+  实测：组合 211 entries；就绪 + `/`（303）与插件路由（200），无 token 401，零 pending。
 - **升级漂移预检**：`python assembly\preflight_upstream.py --ref <tag>`（结构层：路径/行 id/包名/目录深度/engines/会话格式）+ `--payload <dir>`（一次性列出**全部**漂移锚点 + 挂载行可解析性）。退出码 0 无漂移 / 1 有漂移 / 2 致命。
 - **ELF 审计**：`runtime/tools/elfcheck.py` 静态审计全部投放二进制的 PT_LOAD 对齐（16KB 页要求）。
 - **真机冒烟**：`assembly/m1-accept.mjs`、`m2-accept.mjs`、`tier1-accept.mjs`（经 loopback RPC 直驱）。

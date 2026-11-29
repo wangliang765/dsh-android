@@ -72,6 +72,83 @@
 - **#9**：`process.platform === 'android'` 使 @vscode/ripgrep 找不到平台子包；
   直接把 lib/index.js 重写为指向 `/data/data/dev.dsh.spike/files/bin/rg` 的单行 stub。
 
+### 0.2.2-rc.5 升级实测（2026-11-29）：哪些漂移了、为什么
+
+从 0.1.5-rc.2 跳到 0.2.2-rc.5（跨度 0.1→0.2，约 14 个 rc/alpha），**预检报告 5 处漂移**，全部已重推导。
+本轮最大的教训：**PC 启动冒烟抓到一个预检和 androidize 都探不到的启动期死锁**（见结构性变化 1），
+"compose 全绿 ≠ boot 能活"——真实 `bin.js web` 冒烟不可跳过。
+
+| 补丁 | 漂移形态 | 处理方式 |
+|---|---|---|
+| `disable_terminal_rows` | preset 组合从 `*.cordis.yml`（agent-presets 包）搬进 **web-app bundle 的 `presets/*.patch.yml`**；terminal 行带 `disabled: !!js process.platform === 'win32'` 平台门控（安卓上求值为**启用**） | `preset_roots()` 加 web-app presets 根；sweep 接受 `.patch.yml`；对 terminal 家族行（含 `tool-bash-persistent`/`tool-pwsh-persistent`——两者都走 `ctx.terminals.spawn`→node-pty）**无条件钉 `disabled: true`**（替换原门控行，严禁留下重复键——见下）；`_count_enabled_terminal_rows` 把"非 plain true 的 disabled 行"计为启用 |
+| `patch_fs_local_write_link_fallback` | `createIfAbsent !== void 0` → `options.createIfAbsent`（守卫参数改用外层 `displayPath` 局部） | **双形状探测**（legacy / options），preflight 锚点表同步加第二形状并标 shape-tolerant |
+| `patch_attachment_android_io` | 形状未漂移（ancestor walk / staged.path link / bare unlink 全部原样），**新增第 4 个关切**：0.2.x 的 `publishImmutableAlias(root, source, target, sha256)` 用 `link(source, target)` 发布内容寻址对象的别名——安卓上 link(2) EPERM → `ATTACHMENT_WRITE_FAILED`。该站点 rc.2 就已存在但当时补丁没覆盖（历史漏洞面） | 新增 **alias-copy 回退**：`copyFile(source, target)` + 摘要校验。**必须 COPY 不能 rename**——rename 会把 canonical 对象从摘要路径搬走，后续别名请求全部落空。`expected` 断言从 3 关切改为 3+alias（alias 探针存在时必命中） |
+| `install_user_plugins`（结构性） | 0.2.x 运行时解析的安装域闭包 **BFS 根改为 launcher 清单**（`lib/bin.js` → `../package.json`），不再读 `node_modules/@deepseek-ai/dsh/package.json` | 插件注册**改写 launcher 清单**；`rebuild-payload.ps1` 不再用裸 stub 覆盖 `payload/dsh/package.json`（stub 会把闭包掏空 → 所有 `@dsh-external/*` 行 `ERR_MODULE_NOT_FOUND`）；androidize 新增 `mark_payload_private()`（只标 private，**fail-loud 校验 dependencies 非空**） |
+| `pnpm pack`（结构性） | `apps/cli` 新增 `prepack`（stage-dsh-docs.ts，需要工作区 node_modules），staged worktree 故意不装依赖 → pack 必败 | `stage_worktree.py` 剥掉 staged 清单的 `prepack`/`postpack`（tarball 只是闭包门/烟测形状；真实 payload 来自 `pnpm deploy`，deploy 不跑 pack 生命周期） |
+
+**结构性变化（非锚点类）**：
+
+1. **⭐ launcher manifest 是解析闭包的根**（见上表第 4 行）。这是本轮唯一的**设备级致命**漂移：
+   compose（`--dump-config`）在 stub 清单下照样全绿——BFS 根的 deps 为空只是"解析表少了条目"，
+   要到**真实 boot** 挂载 `@dsh-external/*` 行时才炸。冒烟从"dump app-boot.boot"改为**驱真实 CLI**：
+   `loader-dump.mjs` 现在写 overlay 到临时 profile 的用户层后跑 `bin.js --profile web --dump-config`
+   断言（端口插件行 / bash-local / bundle 零跳过 / pty 行零启用），另跑一次 `bin.js web` 到就绪。
+2. **上游会静默跳过解析失败的 bundle**（`skipping profile bundle "..."` 打到 stderr 后继续）——
+   preset yml 一旦重复键（本轮 sweep 首版真实产生过：插入 `disabled: true` 未吞掉原门控行），
+   **整个 web-app bundle 被跳过、设备没有 Web GUI 而 launcher 照样 exit 0**。loader-dump 现把
+   "skipping profile bundle" 计为 FAIL。sweep 修复为"替换并吞行 + 塌缩连续 disabled 行"（幂等可重跑）。
+3. **preset 挂载机制**：shipped preset 从包内 yml 变为 web-app bundle 的 `dsh.bundle.patch` 列表
+   （standard/ptc/minimal/cordis 四个 `*.patch.yml`）；`dsh-agent-preset`/`-registry` 变纯代码包。
+   `minimal.patch.yml` 的 persistent-shell 组带平台门控（pwsh 行在安卓上本来就禁；bash/persistent 行
+   在安卓上启用 → 由 sweep 钉死）。
+4. **sharp 改懒加载**：`createLazyRequire('sharp', import.meta.url)` = 普通 caller-relative CJS require，
+   shim 包照常拦截解析，**无需改 shim**。真正漂移的是**请求图 API**：`readRequestImageFile` 第三参从
+   `{maxPixels, maxBytes}` policy 变为**结构化 route target `{width, height, maxBytes}`**（正整数校验），
+   且上游改为**只缩长边、短边由编码器按纵横比推导** → sharp-shim 的 resize 补上
+   **单维 resize 均匀缩放语义**（缺轴 = `Math.round(源轴 × scale)`，与上游 `Math.round` 预测一致，
+   否则 `verifyRequestImage` 摘要校验必炸）。T18 测试改为经 peer 的 `requestImageDimensions` 构造 target。
+5. **profile 初始化**：`initProfile` 现写 `pnpm-workspace.yaml`（`nodeLinker: hoisted`）与 profile 级
+   `package.json`；out-of-tree 插件解析 = `collectInstallationScopePackages` BFS（installation 域）+
+   profile 域 + linkedRoots。`healProfilesModuleFallback` 移除（0.1.5 的 symlink 投影机制退役，
+   `removeLinkProjections` 会清掉旧投影）。本移植不受影响：无设备端 pnpm，端口插件全部走 installation 域。
+6. **`@vscode/ripgrep` ^1.18.0**：`install_ripgrep` 的 rgPath 重写逻辑不变（两份拷贝照常覆盖），
+   静态 musl rg 15.2.0 继续可用。
+7. **新增须禁行**：`ptc-runtime`（`@deepseek-ai/dsh-ptc-runtime-node`）只在 sandbox 服务存在时激活，
+   其消费方（workflow-ptc / tool-executor-ptc）在 web bundle 中上游已禁 → `android.patch.yml` 追加
+   `- id: ptc-runtime / disabled: true`，否则启动永久挂一条 `waiting for service: sandbox` pending。
+8. **会话格式已演进到 v4**（迁移链 v0→v1→v2→v3→v4）：旧移植版会话落 v0，升级即触发整链迁移；
+   真机验收仍需"打开升级前创建的会话"。
+9. **`complete_peers.py`**：vendored 包会携带**示例工程**的 package.json
+   （`@earendil-works/pi-coding-agent/examples/extensions/*` 声明了没装的 `@anthropic-ai/sandbox-runtime`
+   等）→ 新增 examples/example/samples/templates/fixtures 目录跳过。
+
+**真机三轮迭代（2026-11-29，小米 14 / HyperOS）——PC 全绿之后设备上连环爆出的四个问题**：
+
+1. **⭐ pnpm 11 deploy 是 isolated 布局（junction + `node_modules/.pnpm` 虚拟店），zip 不能展平。**
+   曾尝试两条路都失败：(a) realpath 去重把同一物理文件只发一个挂载路径 → 顶层 `@deepseek-ai/cosmokit`
+   从 zip 里消失，设备 boot 死于 `does not provide an export named 'updateVolatile'`（旧残留 shadow）；(b)
+   把 junction 物化成真实文件 → 破坏 .pnpm 的"兄弟依赖"语义（`hosted-git-info@9` 与它的 `lru-cache@11`
+   是**同层兄弟**而非子目录），顶层平铺出一个任意旧版本 → `LRUCache is not a constructor`。
+   **定案**：`make_runtime_zip.py` 重写为 link-aware——真实文件按实路径入包（不穿过链接），全部链接记录进
+   `links.txt` 清单，`DshService.createRuntimeLinks()` 解包后重建 POSIX symlink（app 目录允许，files/bin/rg
+   有先例）。设备端解析语义与 PC 完全一致，多版本冲突从构造上不可能。pnpm `overrides: link:vendor/*`
+   指向 payload **外**的目标按真实文件物化进链接路径（跳过其内嵌链接——那会拖进整个工作区店）。
+2. **launcher manifest / 启动 bin 双锚点不一致**。0.2.x 解析闭包根 = `bin.js → ../package.json`：PC 冒烟跑
+   `payload/dsh/lib/bin.js`（锚点=launcher 清单，已注册插件 ✓），设备却跑
+   `node_modules/@deepseek-ai/dsh/lib/bin.js`（锚点=内层清单，永远遍历不到 `@dsh-external/*`）→
+   全部端口插件行 ERR_MODULE_NOT_FOUND。→ DshService 改为启动 `runtime/lib/bin.js`，与 PC 冒烟同一入口。
+3. **/data/user/0 vs /data/data 路径形态分裂**。getFilesDir() 给 `/data/user/0/...`，Node realpath 解析出
+   `/data/data/...`（解析条目形态）；app-boot 的 interception router 用**字符串前缀**匹配 profile 目录 →
+   两种形态永不命中 → 全部导入裸落 Node 解析。→ DshService 把喂给 node 的路径统一 `getCanonicalFile()`。
+4. **解包期熄屏节流**：98,765 文件 + 2,700 建链在 HyperOS 熄屏后完全停摆（进程 FGS 未冻但 IO 停）。
+   唤醒屏幕/保活后秒级完成。device-accept 的 400s 窗口对此不够——验收前先 `svc power stayon true`。
+
+设备验收证据（21:52 boot）：READY + 211 entries，6 个端口插件全部 `active`，`plugin-manager`（lru-cache
+修复的直接受益者）active，bash-local/directory-picker-browse active，sandbox/permission/ptc-runtime 全部
+按 overlay 禁用，0 pending。旧会话（2026-08-26，`session.jsonl.zstd` 首记录 `"version":0`）静待 GUI 打开
+触发 v0→…→v4 迁移。两个诊断探针入库：`assembly/device-resolution-probe.mjs`（打印解析表）、
+`assembly/device-session-probe.mjs`（读旧会话格式版本）。
+
 ### 0.1.5-rc.2 升级实测（2026-09-18）：哪些漂移了、为什么
 
 从 0.1.1-rc.2（fork 基线）跳到 0.1.5-rc.2，**预检报告 5 处漂移**，全部已重推导：

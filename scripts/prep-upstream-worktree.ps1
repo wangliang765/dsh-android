@@ -61,7 +61,12 @@ $must = @(
   'packages\fs\fs-local\lib\index.js',
   'packages\session\session-persistence-jsonl\lib\index.js',
   'packages\shell\bash-local\lib\index.js',
-  'packages\preset\agent-presets\presets\minimal\agent.cordis.yml'
+  # 0.2.x preset layout: shipped preset compositions moved from
+  # packages/preset/agent-presets/presets/*.cordis.yml to bundle patch files
+  # inside the web-app bundle; the preset packages are code-only now.
+  'packages\bundle\web-app\presets\minimal.patch.yml',
+  'packages\preset\agent-preset\lib\index.js',
+  'packages\preset\agent-preset-registry\lib\index.js'
 )
 $missing = @()
 foreach ($m in $must) {

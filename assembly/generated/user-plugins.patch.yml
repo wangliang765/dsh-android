@@ -23,12 +23,23 @@
   - id: android-bridge-tools
     name: '@dsh-external/android-bridge-tools'
 
+# --- @dsh-external/dsh-mcp-switch (generated minimal row)
+- insert:
+  - id: dsh-mcp-switch
+    name: '@dsh-external/dsh-mcp-switch'
+
 # --- @dsh-external/dsh-prompt-loader (from its cordis.patch.yml)
 - insert:
   - id: dsh-prompt-loader
     name: '@dsh-external/dsh-prompt-loader'
     config:
       stateFile: /data/data/dev.dsh.spike/files/.dsh/prompt-loader-state.json
+
+# --- @dsh-external/dsh-super-injector (from its cordis.patch.yml)
+- insert:
+  - id: dsh-super-injector
+    name: '@dsh-external/dsh-super-injector'
+    config: {}
 
 # --- @dsh-external/dsh-super-injector (from its cordis.patch.yml)
 - insert:

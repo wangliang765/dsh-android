@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Android-ize a deployed payload in place before zipping.
 
-Currently: disable every @deepseek-ai/dsh-terminal* row inside the shipped
-agent presets — node-pty ships glibc native bindings that cannot load under
-Android's bionic libc, and the preset roster eagerly imports all shipped
-presets at boot.
+Currently: force-disable every pty-backed row inside the shipped agent presets
+— node-pty ships glibc native bindings that cannot load under Android's bionic
+libc, and the preset roster eagerly imports all shipped presets at boot.
+
+Layout history: through 0.1.x the presets were *.cordis.yml files inside the
+dsh-agent-presets package; since 0.2.x they are preset-composition patch files
+(*.patch.yml) shipped inside the web-app bundle and applied by the loader as
+part of the bundle's ordered patch list. preset_roots() covers both shapes.
 """
 import json
 import os
@@ -12,23 +16,88 @@ import re
 import sys
 
 
+# Row names whose backing implementation allocates a pty through node-pty:
+# the terminal packages themselves, plus the persistent shell tools, which
+# drive ctx.terminals.spawn (the same pty backend). A plain `dsh-tool-bash`
+# row spawns a pipe subprocess and must stay enabled (bash-local owns it).
+TERMINAL_FAMILY_PREFIXES = (
+    "@deepseek-ai/dsh-terminal",
+    "@deepseek-ai/dsh-tool-bash-persistent",
+    "@deepseek-ai/dsh-tool-pwsh-persistent",
+)
+
+
+def _row_name(line):
+    """The package name of a loader row's `name:` line, or None."""
+    stripped = line.strip()
+    if not stripped.startswith("name:"):
+        return None
+    return stripped[len("name:"):].strip().strip("'\"")
+
+
+def is_terminal_row(line):
+    name = _row_name(line)
+    return bool(name) and any(name.startswith(prefix) for prefix in TERMINAL_FAMILY_PREFIXES)
+
+
+def _count_enabled_terminal_rows(content):
+    """Rows that would be ENABLED on Android: no disabled line following, or a
+    disabled line that is not plain `true` (e.g. a win32-gated !!js expression
+    evaluates false under `process.platform === 'android'`)."""
+    lines = content.splitlines()
+    enabled = 0
+    for index, line in enumerate(lines):
+        if not is_terminal_row(line):
+            continue
+        following = lines[index + 1].strip() if index + 1 < len(lines) else ""
+        if not following.startswith("disabled:") or following == "disabled:":
+            enabled += 1
+        elif not re.match(r"^disabled:\s*true\s*(#.*)?$", following):
+            enabled += 1
+    return enabled
+
+
 def disable_terminal_rows(path):
+    """Force every pty-backed row off, keeping exactly one `disabled:` line.
+
+    Replacement must CONSUME the original disabled line: leaving both the
+    inserted `disabled: true` and the platform-gated expression produces a
+    duplicated YAML mapping key, which the loader reports as a failed overlay
+    parse and then SKIPS THE WHOLE BUNDLE silently (no fail-loud). Stray
+    disabled lines left by an earlier buggy pass are collapsed the same way.
+    """
     with open(path, encoding="utf-8") as handle:
         lines = handle.readlines()
     out = []
     changed = 0
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("name: '@deepseek-ai/dsh-terminal"):
-            # Idempotent: skip when a disabled row already follows.
-            following = lines[index + 1].strip() if index + 1 < len(lines) else ""
-            if not following.startswith("disabled:"):
-                indent = line[: len(line) - len(line.lstrip())]
-                out.append(line)
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if is_terminal_row(line):
+            indent = line[: len(line) - len(line.lstrip())]
+            following = lines[index + 1].rstrip("\n") if index + 1 < len(lines) else ""
+            has_disabled = following.strip().startswith("disabled:")
+            already_true = bool(has_disabled and re.match(r"^disabled:\s*true\s*(#.*)?$", following.strip()))
+            out.append(line)
+            if has_disabled:
+                out.append(lines[index + 1])
+                index += 2
+            else:
                 out.append(f"{indent}disabled: true  # android: node-pty has no bionic binding\n")
                 changed += 1
-                continue
+                index += 1
+            # A platform-gated expression (rc.5 ships win32 gates) may evaluate
+            # ENABLED on Android, so pin the row off unconditionally; drop the
+            # replaced line plus any further stray disabled lines.
+            if has_disabled and not already_true:
+                out[-1] = f"{indent}disabled: true  # android: pty allocation unsupported (was: {following.strip()})\n"
+                changed += 1
+            while index < len(lines) and lines[index].strip().startswith("disabled:"):
+                index += 1
+                changed += 1
+            continue
         out.append(line)
+        index += 1
     if changed:
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.writelines(out)
@@ -62,13 +131,13 @@ def assert_terminal_rows_disabled(payload, used_roots, disabled, presets_seen):
             for path in _iter_preset_files(root):
                 with open(path, encoding="utf-8") as handle:
                     content = handle.read()
-                still_enabled += len(re.findall(r"name: '@deepseek-ai/dsh-terminal[^\n]*\n(?!\s*disabled:)", content))
+                still_enabled += _count_enabled_terminal_rows(content)
         if still_enabled:
             raise SystemExit(
-                "disable_terminal_rows left %d enabled dsh-terminal row(s) across %d preset file(s); "
+                "disable_terminal_rows left %d enabled pty-backed row(s) across %d preset file(s); "
                 "the row shape drifted (indentation or key order)." % (still_enabled, presets_seen)
             )
-        print("terminal sweep: no enabled dsh-terminal rows in this payload (upstream ships none)")
+        print("terminal sweep: no enabled pty-backed rows in this payload (upstream ships none)")
         return
     print(f"terminal sweep: {disabled} row(s) disabled across {presets_seen} preset file(s)")
 
@@ -396,6 +465,55 @@ def patch_attachment_android_io(payload):
         src = src.replace(link_old, build_link_new('temporary', old_digest))
         applied.append("link-rename")
 
+    # --- (2b) alias publish: link(source, target) -> copy fallback ---------
+    # publishImmutableAlias publishes a content-addressed object under an
+    # alias path. Same link(2) denial as (2), but the fallback must COPY, not
+    # rename: `source` is the canonical objects/<sha> entry, and renaming it
+    # away would break every later lookup by digest. copyFile keeps both
+    # paths, and the existing digest verification still guards the result.
+    alias_probe = "\t\t\tawait link(source, target);\n"
+    # The patched block keeps the original `await link(source, target);` line
+    # (the link attempt stays; only the catch body changes), so the probe
+    # alone cannot distinguish patched from unpatched — the marker can.
+    if "ANDROID-IO-PATCH (alias)" in src:
+        pass  # alias fallback already applied
+    elif alias_probe in src:
+        alias_old = (
+            "\t\ttry {\n"
+            "\t\t\tawait link(source, target);\n"
+            "\t\t} catch (error) {\n"
+            "\t\t\t/* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */\n"
+            "\t\t\tif (!(error instanceof Error && \"code\" in error && error.code === \"EEXIST\")) throw error;\n"
+            "\t\t\tif (await digestFile(target) !== sha256) throw new AttachmentError(\"Stored attachment failed integrity verification.\", \"ATTACHMENT_CORRUPT\");\n"
+            "\t\t}\n"
+        )
+        alias_new = (
+            "\t\ttry {\n"
+            "\t\t\tawait link(source, target);\n"
+            "\t\t} catch (error) {\n"
+            "\t\t\t// ANDROID-IO-PATCH (alias): this kernel denies link(2) inside app data dirs.\n"
+            "\t\t\t// `source` is the canonical content-addressed object, so the fallback must\n"
+            "\t\t\t// COPY, not rename: a rename would move the object out from under its\n"
+            "\t\t\t// digest path and break later alias requests.\n"
+            "\t\t\tconst aliasErrorCode = error instanceof Error && \"code\" in error ? error.code : void 0;\n"
+            "\t\t\tif (aliasErrorCode === \"EEXIST\") {\n"
+            "\t\t\t\tif (await digestFile(target) !== sha256) throw new AttachmentError(\"Stored attachment failed integrity verification.\", \"ATTACHMENT_CORRUPT\");\n"
+            "\t\t\t} else if (aliasErrorCode === \"EPERM\" || aliasErrorCode === \"EACCES\" || aliasErrorCode === \"EXDEV\" || aliasErrorCode === \"ENOSYS\" || aliasErrorCode === \"EINVAL\") {\n"
+            "\t\t\t\tawait copyFile(source, target);\n"
+            "\t\t\t\tif (await digestFile(target) !== sha256) throw new AttachmentError(\"Stored attachment failed integrity verification.\", \"ATTACHMENT_CORRUPT\");\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\tthrow error;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+        )
+        if alias_old not in src:
+            raise RuntimeError(
+                "attachment-local alias publish (link(source, target)) shape drifted — "
+                "re-derive the alias-copy fallback in patch_attachment_android_io"
+            )
+        src = src.replace(alias_old, alias_new)
+        applied.append("alias-copy")
+
     # --- (3) tolerate ENOENT from the post-publish staging cleanup ---------
     # The rename fallback consumes the staging file, so the unconditional
     # cleanup unlink in the success path hits ENOENT and would misreport an
@@ -426,25 +544,103 @@ def patch_attachment_android_io(payload):
         print("attachment-local android io already fully patched")
         return
 
-    # (2) needs rename() imported; add it if the bundle did not already.
+    # (2)/(2b) need rename()/copyFile() imported; add what the bundle lacks.
+    wanted_imports = []
     if any(a.startswith("link-rename") for a in applied):
-        src, added = _ensure_named_imports(src, "node:fs/promises", ["rename"])
+        wanted_imports.append("rename")
+    if "alias-copy" in applied:
+        wanted_imports.append("copyFile")
+    if wanted_imports:
+        src, added = _ensure_named_imports(src, "node:fs/promises", wanted_imports)
         if added:
             print("attachment-local io: added imports %s" % ", ".join(added))
 
     # Require the full set: a partial application means the file is in a shape
-    # this patch does not understand, which must not pass silently.
+    # this patch does not understand, which must not pass silently. The alias
+    # concern joins the set only when upstream still ships the alias publish
+    # site (probe above); its disappearance is a layout change, not a miss.
     expected = {a.split("(")[0] for a in applied}
-    if len(expected) != 3:
+    required = {"ancestor-fsync", "link-rename", "cleanup-unlink"}
+    if "alias-copy" in expected:
+        required.add("alias-copy")
+    if expected != required:
         raise RuntimeError(
-            "attachment-local io patch applied only %s (expected ancestor-fsync, "
-            "link-rename, cleanup-unlink) — re-derive this patch for the new shape"
-            % ", ".join(sorted(applied))
+            "attachment-local io patch applied only %s (expected %s) — "
+            "re-derive this patch for the new shape"
+            % (", ".join(sorted(applied)), ", ".join(sorted(required)))
         )
 
     with open(path, "w", encoding="utf-8", newline="") as handle:
         handle.write(src)
     print("patched attachment-local io: " + ", ".join(applied))
+
+def patch_app_boot_require_builtin(payload):
+    """Make app-boot's internalModules() work without the native addon.
+
+    0.2.x's profile-resolution interception reaches Node's internal module
+    loader exclusively through the `node-addon-require-builtin` native addon,
+    which upstream ships only for darwin/linux/win32 — there is no
+    android-arm64 build, so boot dies at MODULE_NOT_FOUND inside app-boot.
+
+    The Android launcher starts Node with --expose-internals (it has since M1,
+    for cordis-plugin-loader's own requireInternal), which makes every internal
+    id requirable directly. Patch internalModules() to the same two-step
+    strategy hmr and the loader already use: direct require under
+    --expose-internals, native addon otherwise (PC keeps the addon path, so
+    the PC smoke still exercises the stock shape).
+    """
+    rel = os.path.join("node_modules", "@deepseek-ai", "dsh-app-boot", "lib", "index.js")
+    path = os.path.join(payload, rel)
+    with open(path, encoding="utf-8") as handle:
+        src = handle.read()
+    marker = "ANDROID-REQUIRE-BUILTIN-PATCH"
+    if marker in src:
+        print("app-boot require-builtin already patched")
+        return
+
+    original = (
+        "function internalModules() {\n"
+        "\tconst addon = createRequire(import.meta.url)(\"node-addon-require-builtin\");\n"
+        "\tconst esmModule = addon.requireBuiltin(\"internal/modules/esm/loader\");\n"
+    )
+    replacement = (
+        "function internalModules() {\n"
+        "\t// " + marker + ": the require-builtin native addon has no android-arm64\n"
+        "\t// build. The Android launcher starts Node with --expose-internals, which\n"
+        "\t// makes internal ids requirable directly — the same two-step strategy\n"
+        "\t// cordis-plugin-loader.requireInternal and dsh-hmr already use.\n"
+        "\tconst requireInternalModule = (id) => {\n"
+        "\t\tconst require = createRequire(import.meta.url);\n"
+        "\t\tif (process.execArgv.includes(\"--expose-internals\")) try {\n"
+        "\t\t\treturn require(id);\n"
+        "\t\t} catch {}\n"
+        "\t\treturn require(\"node-addon-require-builtin\").requireBuiltin(id);\n"
+        "\t};\n"
+        "\tconst esmModule = requireInternalModule(\"internal/modules/esm/loader\");\n"
+    )
+    if original not in src:
+        raise SystemExit(
+            "app-boot internalModules() shape drifted; update patch_app_boot_require_builtin"
+        )
+    src = src.replace(original, replacement)
+    # The remaining addon call sites route through the same helper.
+    for internal_id in (
+        "internal/modules/cjs/loader",
+        "internal/modules/helpers",
+        "internal/modules/esm/utils",
+        "internal/modules/esm/resolve",
+    ):
+        probe = f"addon.requireBuiltin(\"{internal_id}\")"
+        if probe not in src:
+            raise SystemExit(
+                f"app-boot requireBuiltin call for {internal_id} drifted; "
+                "update patch_app_boot_require_builtin"
+            )
+        src = src.replace(probe, f"requireInternalModule(\"{internal_id}\")")
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(src)
+    print("patched app-boot internalModules() -> expose-internals first, addon fallback")
+
 
 def install_koffi_stub(payload):
     """Replace koffi with an Android-safe stub that satisfies descriptor consumers.
@@ -710,8 +906,17 @@ def patch_fs_local_write_link_fallback(payload):
         "\t\t\tawait throwGuardedCreateFailure(error, absolutePath, createIfAbsent.displayPath, inspectPublicationTarget);\n"
         "\t\t}\n"
     )
+    # 0.2.x inlined the option read into the condition; the guard call is
+    # unchanged. Either shape is the same code to patch.
+    original_block_options = (
+        "\t\tif (options.createIfAbsent) try {\n"
+        "\t\t\tawait linkFile(tempPath, absolutePath);\n"
+        "\t\t} catch (error) {\n"
+        "\t\t\tawait throwGuardedCreateFailure(error, absolutePath, displayPath, inspectPublicationTarget);\n"
+        "\t\t}\n"
+    )
     patched_block = (
-        "\t\tif (createIfAbsent !== void 0) try {\n"
+        "\t\tif (options.createIfAbsent) try {\n"
         "\t\t\tawait linkFile(tempPath, absolutePath);\n"
         "\t\t} catch (linkError) {\n"
         "\t\t\t// ANDROID LINK FALLBACK: hardened OEM ROMs deny hardlink(2)\n"
@@ -719,12 +924,22 @@ def patch_fs_local_write_link_fallback(payload):
         "\t\t\tif (linkError && (linkError.code === 'EACCES' || linkError.code === 'EPERM'))\n"
         "\t\t\t\tawait rename(tempPath, absolutePath);\n"
         "\t\t\telse\n"
-        "\t\t\t\tawait throwGuardedCreateFailure(linkError, absolutePath, createIfAbsent.displayPath, inspectPublicationTarget);\n"
+        "\t\t\t\tawait throwGuardedCreateFailure(linkError, absolutePath, displayPath, inspectPublicationTarget);\n"
         "\t\t}\n"
     )
-    if original_block not in source:
+    patched_block_legacy = patched_block.replace(
+        "if (options.createIfAbsent) try {",
+        "if (createIfAbsent !== void 0) try {",
+    ).replace(
+        "absolutePath, displayPath, inspectPublicationTarget);\n",
+        "absolutePath, createIfAbsent.displayPath, inspectPublicationTarget);\n",
+    )
+    if original_block_options in source:
+        source = source.replace(original_block_options, patched_block)
+    elif original_block in source:
+        source = source.replace(original_block, patched_block_legacy)
+    else:
         raise SystemExit("fs-local writeFileAtomic block drifted; update patch_fs_local_write_link_fallback")
-    source = source.replace(original_block, patched_block)
     with open(source_path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(source)
     print("patched fs-local write link->rename fallback")
@@ -953,6 +1168,36 @@ def _insert_rows_from(path):
     return rows
 
 
+def mark_payload_private(payload):
+    """Keep the launcher manifest, only marking it private.
+
+    The launcher (payload/package.json) IS the @deepseek-ai/dsh manifest pnpm
+    deploy wrote. Since 0.2.x the runtime resolution's installation-scope
+    dependency walk (app-boot collectInstallationScopePackages) roots at
+    lib/bin.js -> ../package.json and makes every listed dependency
+    loader-visible — the manifest's dependency list IS the closure. The old
+    bare stub (`dsh-android-payload`, no dependencies) emptied that closure:
+    port-plugin loader rows then failed at boot with ERR_MODULE_NOT_FOUND.
+    """
+    path = os.path.join(payload, "package.json")
+    with open(path, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    if not isinstance(manifest.get("dependencies"), dict) or not manifest["dependencies"]:
+        raise SystemExit(
+            f"launcher manifest {path} carries no dependencies — the runtime "
+            "resolution closure (0.2.x) would be empty. pnpm deploy must write "
+            "the @deepseek-ai/dsh manifest here; do not replace it with a stub."
+        )
+    if manifest.get("private") is not True:
+        manifest["private"] = True
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(manifest, handle, indent=2)
+            handle.write("\n")
+        print("launcher manifest marked private (dependencies kept for the resolution closure)")
+    else:
+        print("launcher manifest already private")
+
+
 def install_user_plugins(payload):
     """Copy port-owned plugins into the payload's node_modules AND make them
     resolvable.
@@ -1034,9 +1279,13 @@ def install_user_plugins(payload):
         print(f"copied user plugin {pkg_name} -> {dst}")
         vendor_missing_runtime_deps(src_dir, nm, pkg_name)
 
-    # Register every copied plugin in the dsh manifest so the boot-time closure
-    # walk links them into the flat profile fallback (the resolution leg).
-    app_manifest_path = os.path.join(nm, "@deepseek-ai", "dsh", "package.json")
+    # Register every copied plugin in the LAUNCHER manifest — the root of the
+    # runtime resolution's installation-scope dependency walk since 0.2.x
+    # (app-boot collectInstallationScopePackages reads lib/bin.js ->
+    # ../package.json). Until 0.1.x the walk ran from the dsh package's own
+    # manifest inside node_modules, so the registration targeted that copy;
+    # the launcher anchor is what makes the rows loader-visible now.
+    app_manifest_path = os.path.join(payload, "package.json")
     with open(app_manifest_path, encoding="utf-8") as handle:
         manifest = json.load(handle)
     deps = manifest.setdefault("dependencies", {})
@@ -1049,7 +1298,7 @@ def install_user_plugins(payload):
         with open(app_manifest_path, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(manifest, handle, indent=2)
             handle.write("\n")
-        print(f"registered user plugins into dsh manifest dependencies: {', '.join(sorted(copied))}")
+        print(f"registered user plugins into launcher manifest dependencies: {', '.join(sorted(copied))}")
 
     # Mounting leg. Every copied plugin gets an insert row, and the row set is
     # verified against the payload so an overlay pointing at a package the
@@ -1303,21 +1552,24 @@ def install_user_agent_presets(payload):
 def preset_roots(payload):
     """Every directory that can hold shipped agent presets, in priority order.
 
-    The preset layout moved upstream (rc.2):
+    The preset layout moved twice upstream:
 
-    - OLD: the CLI mounted a config tree into the payload at
+    - OLD (<= 0.1.4): the CLI mounted a config tree into the payload at
       `config/agent-presets/` (materialized by the build, shipped in runtime.zip).
-    - NEW: presets live INSIDE the `@deepseek-ai/dsh-agent-presets` package
-      (`presets/`), and `apps/cli` declares them via `dsh.configTrees` with
-      `mount: config/agent-presets` + `path: .../presets`. A `--prod` pnpm
-      deploy excludes the CLI's config tree (`files: ["lib/*.js"]`), so the
-      payload has no `config/` at all and the package copy is authoritative.
+    - 0.1.5: presets lived INSIDE the `@deepseek-ai/dsh-agent-presets` package
+      (`presets/`, *.cordis.yml).
+    - NEW (0.2.x): preset compositions are loader patch files (*.patch.yml)
+      shipped inside the web-app bundle (`dsh.bundle.patch` applies them in
+      order: standard, ptc, minimal, cordis). The preset packages
+      (`dsh-agent-preset`, `dsh-agent-preset-registry`) are code-only now.
 
-    Returning both means one sweep covers either layout, and the fail-loud
-    assertion in assert_terminal_rows_disabled() still catches the case where
-    neither exists. Also locates user presets under `config/user-agent-presets`.
+    Returning every known shape means one sweep covers any layout, and the
+    fail-loud assertion in assert_terminal_rows_disabled() still catches the
+    case where none exists. Also locates user presets under
+    `config/user-agent-presets`.
     """
     return [
+        os.path.join(payload, "node_modules", "@deepseek-ai", "dsh-web-app", "presets"),
         os.path.join(payload, "config", "agent-presets"),
         os.path.join(payload, "config", "presets"),
         os.path.join(payload, "node_modules", "@deepseek-ai", "dsh-agent-presets", "presets"),
@@ -1328,7 +1580,7 @@ def preset_roots(payload):
 def _iter_preset_files(root):
     for current, _dirs, files in os.walk(root):
         for name in files:
-            if name.endswith(".cordis.yml"):
+            if name.endswith(".cordis.yml") or name.endswith(".patch.yml"):
                 yield os.path.join(current, name)
 
 
@@ -1368,7 +1620,13 @@ def main():
     # Android app sandbox (see function doc).
     patch_attachment_android_io(payload)
     install_ripgrep(payload)
+    # The launcher manifest must keep its dependency closure (0.2.x resolution
+    # roots there); do this before install_user_plugins edits the same file.
+    mark_payload_private(payload)
     install_user_plugins(payload)
+    # 0.2.x profile resolution needs Node internals; the native addon has no
+    # android build, but the launcher runs with --expose-internals.
+    patch_app_boot_require_builtin(payload)
     # A port plugin importing a removed upstream export kills the entire boot at
     # ESM instantiation, so verify the import contract at build time.
     assert_plugin_imports_resolvable(payload)

@@ -24,6 +24,10 @@ const readFixture = (name) => readFileSync(join(FIXTURES, name));
 
 const ATTACHMENT_LOCAL = 'E:/code/dsh-android/assembly/payload/dsh/node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js';
 const att = await import('file:///' + ATTACHMENT_LOCAL.replace(/\\/g, '/'));
+// Peer package (requestImageDimensions lives here since rc.2), loaded by the
+// same absolute-path trick: the test directory is outside the payload's
+// node_modules, so bare-specifier resolution cannot find it.
+const DSH_ATTACHMENT_PEER = 'E:/code/dsh-android/assembly/payload/dsh/node_modules/@deepseek-ai/dsh-attachment/lib/index.js';
 
 const results = [];
 let seq = 0;
@@ -252,28 +256,32 @@ const LIMITS = {
 		const policy = { maxPixels: 300000, maxBytes: 96 * 1024 };
 		// NOTE (rc.2): requestImageDimensions is no longer re-exported from
 		// attachment-local (it is imported from @deepseek-ai/dsh-attachment).
-		// Import it from the peer package when available; otherwise skip the
-		// exact-dimension assertion rather than failing on a moved helper.
+		// NOTE (rc.5): readRequestImageFile's third argument is now a structured
+		// route target `{ width, height, maxBytes }` validated as positive
+		// integers (rc.2 took the raw `{ maxPixels, maxBytes }` policy). The
+		// route dimensions must come from requestImageDimensions; without the
+		// helper there is no way to build a valid target, so the test fails
+		// loud rather than silently skipping the roundtrip.
 		let want = null;
 		if (typeof att.requestImageDimensions === 'function') {
 			want = att.requestImageDimensions(norm.ref.width, norm.ref.height, policy.maxPixels);
 		} else {
-			try {
-				const peer = require_('@deepseek-ai/dsh-attachment');
-				if (typeof peer.requestImageDimensions === 'function') {
-					want = peer.requestImageDimensions(norm.ref.width, norm.ref.height, policy.maxPixels);
-				}
-			} catch { /* peer not resolvable from the test's module scope */ }
+			const peer = require_(DSH_ATTACHMENT_PEER);
+			if (typeof peer.requestImageDimensions === 'function') {
+				want = peer.requestImageDimensions(norm.ref.width, norm.ref.height, policy.maxPixels);
+			}
 		}
+		assert(want && Number.isInteger(want.width) && Number.isInteger(want.height),
+			'route dimensions unavailable (requestImageDimensions missing from peer)');
+		const target = { width: want.width, height: want.height, maxBytes: policy.maxBytes };
 		const t0 = Date.now();
-		const first = await att.readRequestImageFile(root, norm, policy);
+		const first = await att.readRequestImageFile(root, norm, target);
 		const createMs = Date.now() - t0;
 		const t1 = Date.now();
-		const second = await att.readRequestImageFile(root, norm, policy);
+		const second = await att.readRequestImageFile(root, norm, target);
 		const cacheMs = Date.now() - t1;
 		console.log(`      -> ${first.width}x${first.height} ${first.mediaType} create=${createMs}ms cached=${cacheMs}ms`);
-		if (want) assert(first.width === want.width && first.height === want.height, `want ${want.width}x${want.height}`);
-		else console.log('      -> (requestImageDimensions not exported; dims asserted against maxPixels only)');
+		assert(first.width === want.width && first.height === want.height, `want ${want.width}x${want.height}`);
 		assert(first.width * first.height <= policy.maxPixels, 'request pixel budget');
 		assert(first.data.byteLength <= policy.maxBytes, 'request byte budget');
 		assert(second.data.byteLength === first.data.byteLength, 'cache identical size');

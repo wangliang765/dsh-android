@@ -115,6 +115,12 @@ foreach ($llRel in $llCandidates) {
     break
   }
 }
+# NOTE: apps/cli's 0.2.x `prepack` needs workspace node_modules that the
+# staged worktree deliberately lacks; stage_worktree.py strips pack
+# lifecycles from the staged manifests so this pack cannot fail on them.
+# The tarballs are only the closure gate / smoke shape (make_consumer.py);
+# the real payload comes from `pnpm deploy` below, which copies workspace
+# packages without pack lifecycles.
 Invoke-Native 'pnpm pack' {
   pnpm @packFilters --recursive pack --pack-destination (Join-Path $Asm 'tarballs') 2>&1 | Select-Object -Last 2
 }
@@ -136,8 +142,16 @@ Write-Host "== [6/7] complete peers + androidize =="
 Invoke-Native 'complete_peers.py' {
   python (Join-Path $Asm 'complete_peers.py') (Join-Path $payloadParent 'dsh') $Upstream
 }
-'{"name":"dsh-android-payload","version":"0.0.0","private":true,"type":"module"}' |
-  Set-Content (Join-Path $payloadParent 'dsh\package.json') -Encoding utf8
+# NOTE: pnpm 11 deploy leaves an isolated layout (junctions + node_modules/.pnpm).
+# That layout is preserved: make_runtime_zip.py stores real files plus a
+# links.txt manifest, and DshService recreates the symlinks after extraction.
+# Do NOT materialize the junctions — flattening breaks per-consumer dependency
+# versions (multi-version packages resolve through their .pnpm siblings).
+# NOTE: the launcher manifest (payload/dsh/package.json) must KEEP the deployed
+# @deepseek-ai/dsh manifest. 0.2.x roots the runtime resolution's installation-
+# scope dependency walk at lib/bin.js -> ../package.json; a bare stub (the
+# pre-0.2 shape) empties that closure and every port-plugin loader row fails
+# at boot with ERR_MODULE_NOT_FOUND. androidize_payload.py marks it private.
 # androidize is the patch gate: its fail-loud assertions MUST abort the build.
 Invoke-Native 'androidize_payload.py' {
   python (Join-Path $Asm 'androidize_payload.py') (Join-Path $payloadParent 'dsh')

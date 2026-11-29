@@ -86,7 +86,10 @@ REQUIRED_PATHS = [
     "apps/cli/package.json",
     "packages/bundle/base/cordis.patch.yml",
     "packages/bundle/web-app/cordis.patch.yml",
-    "packages/preset/agent-presets/package.json",
+    # Preset layout history: <= 0.1.x shipped presets as *.cordis.yml inside
+    # dsh-agent-presets; 0.2.x ships preset compositions as *.patch.yml bundle
+    # patch files inside the web-app bundle (preset packages are code-only).
+    "packages/bundle/web-app/presets/minimal.patch.yml",
     "packages/shell/bash-local/package.json",
 ]
 
@@ -162,34 +165,61 @@ def phase_a(repo: str, ref: str) -> None:
             record(DRIFT, "A3 names", f"{path} declares '{name}', overlay expects '{expect}'")
 
     # A4 -- agent presets: where do *.cordis.yml presets live now?
-    preset_files = [f for f in files if f.endswith(".cordis.yml") and "/presets/" in f]
-    system_presets = sorted({os.path.dirname(f) for f in preset_files if "/tests/" not in f})
+    # Preset compositions: either layout the patcher handles.
+    # - <= 0.1.x: *.cordis.yml under a presets/ directory
+    # - 0.2.x:    *.patch.yml bundle patch files under packages/bundle/web-app/presets/
+    preset_files = [f for f in files
+                    if (f.endswith(".cordis.yml") or f.endswith(".patch.yml"))
+                    and "/presets/" in f and not f.startswith("snapshots/")]
+    system_presets = sorted({os.path.dirname(f) for f in preset_files
+                             if "/tests/" not in f and "/fixtures/" not in f})
     if system_presets:
         record(INFO, "A4 presets", f"{len(system_presets)} shipped preset dirs, e.g. {system_presets[0]}")
         record(INFO, "A4 presets", f"names: {', '.join(os.path.basename(d) for d in system_presets)}")
     else:
-        record(DRIFT, "A4 presets", "no shipped */presets/*/*.cordis.yml found -- "
-                                     "disable_terminal_rows() walk path needs re-derivation")
+        record(DRIFT, "A4 presets", "no shipped */presets/* preset composition files found -- "
+                                     "preset_roots() walk path needs re-derivation")
 
-    # A5 -- package tree depth. rebuild-payload.ps1 copies packages/<group>/<pkg>/lib
-    # and stage_worktree.py walks at depth 3; anything deeper is silently skipped.
-    # Test fixtures legitimately nest deeper and are never packed, so exclude them.
-    too_deep = []
-    for f in files:
-        m = re.match(r"^packages/(.+)/package\.json$", f)
+    # A5 -- package tree depth. rebuild-payload.ps1 copies packages/<group>/<pkg>
+    # ENTIRE directories and stage_worktree.py walks workspace members at depth 3;
+    # a WORKSPACE member deeper than packages/<group>/<pkg> would be silently
+    # skipped by the staging walk. Interior package.json files inside a member
+    # (e.g. 0.2.x agent-preset's skills/dsh-doc/templates/*/package.json) are just
+    # files of that member: copied whole, packed by the member's `files` field.
+    # The membership contract lives in pnpm-workspace.yaml's globs, so a depth
+    # drift is a GLOB change, not a stray nested package.json.
+    workspace_yaml = git_show(repo, ref, "pnpm-workspace.yaml") or ""
+    deep_globs = []
+    for line in workspace_yaml.splitlines():
+        m = re.match(r"\s*-\s*(.+?)\s*(?:#.*)?$", line)
         if not m:
             continue
-        rel = m.group(1)
-        if "/tests/" in f or "/fixtures/" in f or "/examples/" in f:
+        glob = m.group(1).strip().strip('"\'')
+        if glob.startswith("packages/"):
+            # Depth below the packages/ root: packages/*/* is the healthy
+            # two-level member layout; anything deeper (or an open /** sweep)
+            # could place a workspace member beyond the staging walk.
+            tail = [p for p in glob[len("packages/"):].split("/") if p]
+            if glob.endswith("/**") or len(tail) > 2:
+                deep_globs.append(glob)
+    deep_members = []
+    for f in files:
+        if not f.endswith("/package.json"):
             continue
-        parts = rel.split("/")
-        if len(parts) > 2:
-            too_deep.append(rel)
-    if too_deep:
-        record(DRIFT, "A5 depth", f"{len(too_deep)} package(s) nested deeper than packages/<group>/<pkg>: "
-                                  f"{', '.join(sorted(too_deep)[:5])}")
+        rel = f[len("packages/"):-len("/package.json")] if f.startswith("packages/") else None
+        if rel is None or "/tests/" in f or "/fixtures/" in f or "/examples/" in f or "/node_modules/" in f:
+            continue
+        if len(rel.split("/")) > 2:
+            deep_members.append(rel)
+    if deep_globs:
+        record(DRIFT, "A5 depth", f"pnpm-workspace globs reach deeper than packages/<group>/<pkg>: "
+                                  f"{', '.join(deep_globs)} -- stage_worktree.py discover() walk needs "
+                                  f"re-derivation (deep package.jsons seen: {', '.join(sorted(deep_members)[:5]) or 'none'})")
+    elif deep_members:
+        record(INFO, "A5 depth", f"{len(deep_members)} interior package.json(s) inside members (not workspace "
+                                 f"members; copied whole by the tree copy): {', '.join(sorted(deep_members)[:5])}")
     else:
-        record(OK, "A5 depth", "every shipped package sits at packages/<group>/<pkg>")
+        record(OK, "A5 depth", "workspace globs keep every member at packages/<group>/<pkg>")
 
     # A6 -- engines vs the termux Node runtime (24.18.0)
     root_pkg = git_show(repo, ref, "package.json")
@@ -223,25 +253,41 @@ def phase_a(repo: str, ref: str) -> None:
     else:
         record(OK, "A8 sessionfmt", "no released session-format migrations in tree")
 
-    # A9 -- sharp loading contract: the shim must satisfy it
+    # A9 -- sharp loading contract: the shim intercepts whatever 'sharp'
+    # resolves to from attachment-local. That holds as long as sharp stays an
+    # EXTERNAL dependency (deployed as its own package the shim replaces);
+    # it breaks only if the lib bundles sharp inline (no node_modules lookup).
+    # createLazyRequire (0.2.x) is a plain caller-relative require and is fine.
+    att_manifest = git_show(repo, ref, "packages/attachment/attachment-local/package.json")
+    sharp_dep = False
+    if att_manifest:
+        try:
+            att = json.loads(att_manifest)
+            sharp_dep = isinstance((att.get("dependencies") or {}).get("sharp"), str)
+        except ValueError:
+            pass
     sharp_src = git_show(repo, ref, "packages/attachment/attachment-local/src/sharp.ts")
-    if sharp_src and "createLazyRequire" in sharp_src:
-        record(DRIFT, "A9 sharp", "attachment-local now loads sharp via createLazyRequire "
-                                  "(lazy CJS require) -- revalidate sharp-shim entry shape")
+    if sharp_dep:
+        record(OK, "A9 sharp", "sharp stays an external dependency of attachment-local; "
+                               "the shim package keeps intercepting resolution")
     elif sharp_src:
-        record(INFO, "A9 sharp", "attachment-local sharp.ts present without createLazyRequire")
+        record(DRIFT, "A9 sharp", "attachment-local no longer declares sharp as a dependency "
+                                  "(bundled inline?) -- the shim can no longer intercept")
 
-    # A10 -- user-plugin resolution leg: healProfilesModuleFallback vs new fallback table
+    # A10 -- user-plugin resolution leg. install_user_plugins registers port
+    # plugins in the @deepseek-ai/dsh manifest dependencies; boot must walk
+    # that manifest's dependency graph to make packages loader-visible.
     profile_src = git_show(repo, ref, "packages/boot/app-boot/src/profile.ts")
-    if profile_src:
-        if "healProfilesModuleFallback" in profile_src:
-            record(OK, "A10 plugins", "healProfilesModuleFallback still present")
-        elif "PROFILE_MODULE_FALLBACK_DIR" in profile_src:
-            record(DRIFT, "A10 plugins", "profile resolution replaced by a declarative fallback table "
-                                         "(PROFILE_MODULE_FALLBACK_DIR); the manifest-deps BFS trick "
-                                         "in install_user_plugins() needs re-derivation")
-        else:
-            record(DRIFT, "A10 plugins", "neither mechanism found in app-boot/src/profile.ts")
+    if profile_src and ("collectInstallationScopePackages" in profile_src
+                        or "profileDependencyNames" in profile_src):
+        record(OK, "A10 plugins", "installation-scope dependency BFS still reads the dsh manifest "
+                                  "(manifest-deps trick in install_user_plugins() stays valid)")
+    elif profile_src and "healProfilesModuleFallback" in profile_src:
+        record(OK, "A10 plugins", "healProfilesModuleFallback still present")
+    elif profile_src:
+        record(DRIFT, "A10 plugins", "installation-scope BFS not found in app-boot/src/profile.ts -- "
+                                     "the manifest-deps trick in install_user_plugins() needs "
+                                     "re-derivation for the new resolution mechanism")
     else:
         record(INFO, "A10 plugins", "packages/boot/app-boot/src/profile.ts not in tree (moved?)")
 
@@ -292,11 +338,19 @@ ANCHOR_GROUPS: list[tuple[str, list[str], list[tuple[str, str]]]] = [
             "node_modules/@deepseek-ai/dsh-fs-local/lib/index.js",
         ],
         [
-            ("writeFileAtomic createIfAbsent",
+            ("writeFileAtomic createIfAbsent (legacy)",
              "\t\tif (createIfAbsent !== void 0) try {\n"
              "\t\t\tawait linkFile(tempPath, absolutePath);\n"
              "\t\t} catch (error) {\n"
              "\t\t\tawait throwGuardedCreateFailure(error, absolutePath, createIfAbsent.displayPath, inspectPublicationTarget);\n"
+             "\t\t}\n"),
+            # 0.2.x inlined the option read into the condition and renamed the
+            # guard's display-path argument to the surrounding local.
+            ("writeFileAtomic createIfAbsent (options, 0.2.x)",
+             "\t\tif (options.createIfAbsent) try {\n"
+             "\t\t\tawait linkFile(tempPath, absolutePath);\n"
+             "\t\t} catch (error) {\n"
+             "\t\t\tawait throwGuardedCreateFailure(error, absolutePath, displayPath, inspectPublicationTarget);\n"
              "\t\t}\n"),
         ],
     ),
@@ -355,6 +409,8 @@ ANCHOR_GROUPS: list[tuple[str, list[str], list[tuple[str, str]]]] = [
 #: shapes, so it is validated by _REQUIRED_CONCERNS below instead.
 SHAPE_TOLERANT = {
     "patch_attachment_webp_fallback": 1,
+    # 0.2.x changed the createIfAbsent condition shape; either form patches.
+    "patch_fs_local_write_link_fallback": 1,
 }
 
 #: For shape-tolerant groups: label prefixes forming distinct concerns, each of
