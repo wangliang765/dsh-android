@@ -40,6 +40,14 @@
 - id: permission
   disabled: true
 
+# The presets CLIENT half (settings "权限" row + composer preset selector)
+# mounts independently of the host row above. With the host absent its catalog
+# RPC 404s and the settings page renders the raw gateway error with a disabled
+# "不可用" select. There is nothing to switch on Android (one fixed
+# danger-full-access mode), so the client row goes too.
+- id: ui-permission
+  disabled: true
+
 # 0.2.x: the PTC tool-calling runtime mounts only against the sandbox service
 # (the same kernel-runner seam Android has no implementation for). Its
 # consumers (workflow-ptc, tool-executor-ptc) are upstream-disabled in the web

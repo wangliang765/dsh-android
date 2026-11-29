@@ -16,14 +16,27 @@ import re
 import sys
 
 
-# Row names whose backing implementation allocates a pty through node-pty:
-# the terminal packages themselves, plus the persistent shell tools, which
-# drive ctx.terminals.spawn (the same pty backend). A plain `dsh-tool-bash`
-# row spawns a pipe subprocess and must stay enabled (bash-local owns it).
+# Row names whose backing implementation cannot exist on Android. Two families:
+#
+# PTY family — allocates through node-pty (glibc/musl bindings, no bionic):
+#   the terminal packages, plus the persistent shell tools, which drive
+#   ctx.terminals.spawn (the same pty backend).
+# PTC family — waits on the ptcRuntime service, which only exists when the
+#   sandbox service does (0.2.x ptc-runtime mounts `sandbox`, and Android has
+#   no kernel runner, so ptc-runtime is disabled in android.patch.yml):
+#   workflow-ptc provides the workflowEngine the workflow tool consumes; the
+#   PTC tool executor waits on ptcRuntime directly. A preset session whose
+#   composition leaves any of these waiting fails agent-preset validation and
+#   the preset is unusable in the picker, so the sweep pins them off.
+# A plain `dsh-tool-bash` row spawns a pipe subprocess and must stay enabled
+# (bash-local owns it).
 TERMINAL_FAMILY_PREFIXES = (
     "@deepseek-ai/dsh-terminal",
     "@deepseek-ai/dsh-tool-bash-persistent",
     "@deepseek-ai/dsh-tool-pwsh-persistent",
+    "@deepseek-ai/dsh-workflow-ptc",
+    "@deepseek-ai/dsh-tool-workflow",
+    "@deepseek-ai/dsh-tool-executor-ptc",
 )
 
 
@@ -83,7 +96,7 @@ def disable_terminal_rows(path):
                 out.append(lines[index + 1])
                 index += 2
             else:
-                out.append(f"{indent}disabled: true  # android: node-pty has no bionic binding\n")
+                out.append(f"{indent}disabled: true  # android: pty/ptc backend unavailable\n")
                 changed += 1
                 index += 1
             # A platform-gated expression (rc.5 ships win32 gates) may evaluate
@@ -574,6 +587,82 @@ def patch_attachment_android_io(payload):
         handle.write(src)
     print("patched attachment-local io: " + ", ".join(applied))
 
+
+def patch_node_addon_system_flock(payload):
+    """Stub @deepseek-ai/node-addon-system's flock entry for Android.
+
+    The session write lease (dsh-session-persistence-jsonl) arbitrates
+    cross-process write ownership of a session directory with a non-blocking
+    flock(2) taken through this native entry, which upstream ships only for
+    glibc/musl linux and darwin — and the JS loader rejects every other
+    platform before even trying (`flock is not supported on android-arm64`),
+    killing every session write.
+
+    Upstream itself ships the precedent for a no-op: the browser worker stubs
+    this exact entry to immediate success because it is single-process ("the
+    in-process write claim already excludes every writer"). The Android host
+    runs exactly one node process per DSH_HOME, so cross-process exclusion is
+    vacuous there too; the stub mirrors that rationale, keeps linux/darwin on
+    the real binding (the PC smoke still exercises it), and fails loud if the
+    module shape drifts.
+    """
+    import shutil as _shutil
+
+    marker = "// ANDROID FLOCK STUB"
+    original = (
+        "function loadBinding() {\n"
+        "    if (binding)\n"
+        "        return binding;\n"
+        "    const { platform, arch } = process;\n"
+        "    if (platform !== 'linux' && platform !== 'darwin') {\n"
+    )
+    replacement = (
+        "function loadBinding() {\n"
+        "    if (binding)\n"
+        "        return binding;\n"
+        "    const { platform, arch } = process;\n"
+        "    " + marker + ": bionic has no glibc/musl binding to load, and the\n"
+        "    // Android host is single-process (one node per DSH_HOME), so\n"
+        "    // cross-process exclusion is vacuous — mirror upstream's own\n"
+        "    // browser-worker stub (immediate acquisition, errno 0).\n"
+        "    if (platform === 'android') {\n"
+        "        binding = { tryLock(_fd, resolve) { resolve(0); } };\n"
+        "        return binding;\n"
+        "    }\n"
+        "    if (platform !== 'linux' && platform !== 'darwin') {\n"
+    )
+    patched = 0
+    nm_root = os.path.join(payload, "node_modules")
+    for dirpath, dirs, files in os.walk(nm_root):
+        if os.path.basename(dirpath) != "lib":
+            continue
+        if os.path.basename(os.path.dirname(dirpath)) != "node-addon-system":
+            continue
+        candidate = os.path.join(dirpath, "flock.js")
+        if not os.path.isfile(candidate):
+            continue
+        with open(candidate, encoding="utf-8") as handle:
+            src = handle.read()
+        if marker in src:
+            patched += 1
+            continue
+        if original not in src:
+            raise SystemExit(
+                "node-addon-system flock.js shape drifted; update "
+                "patch_node_addon_system_flock (" + candidate + ")"
+            )
+        src = src.replace(original, replacement)
+        with open(candidate, "w", encoding="utf-8", newline="") as handle:
+            handle.write(src)
+        patched += 1
+    if not patched:
+        raise SystemExit(
+            "no @deepseek-ai/node-addon-system flock.js found in the payload — "
+            "the session lease cannot be patched; update patch_node_addon_system_flock"
+        )
+    print(f"patched {patched} node-addon-system flock.js copy(ies) -> android single-process stub")
+
+
 def patch_app_boot_require_builtin(payload):
     """Make app-boot's internalModules() work without the native addon.
 
@@ -805,25 +894,22 @@ def _ensure_named_imports(source, module, names):
 def patch_session_link_fallback(payload):
     """Add a rename() fallback to the JSONL session publisher's link() publish.
 
-    Hardened OEM ROMs (MIUI/HarmonyOS SELinux) deny hardlink creation inside
-    app-private data dirs, which kills every session materialization with
-    EACCES. When link() fails with EACCES/EPERM and the destination is absent,
-    publish via rename() instead — the single-process mobile host gives up the
-    multi-writer TOCTOU guarantee the source deliberately keeps on desktop.
+    Hardened OEM ROMs (MIUI/HyperOS SELinux) deny hardlink creation inside
+    app-private data dirs UNCONDITIONALLY — EACCES whether or not the
+    destination exists — which kills every session materialization. When
+    link() fails with EACCES/EPERM, publish via rename() instead: rename(2)
+    replaces an existing destination, and on the single-process mobile host
+    the lease holder is the only writer, so publishing the newer generation
+    over a previous publish is exactly the intended outcome. The multi-writer
+    TOCTOU guarantee the source deliberately keeps on desktop is given up.
+
+    0.2.x deploys materialize this package BOTH as the top-level hoisted dir
+    and as a real copy inside the .pnpm store; the import may resolve through
+    either, so every real copy is patched (symlinked duplicates dedupe by
+    realpath and are written once).
     """
-    rel = os.path.join("node_modules", "@deepseek-ai", "dsh-session-persistence-jsonl", "lib", "index.js")
-    path = os.path.join(payload, rel)
-    with open(path, encoding="utf-8") as handle:
-        source = handle.read()
-
-    if "ANDROID LINK FALLBACK" in source:
-        print("session link fallback already patched")
-        return
-    source, added = _ensure_named_imports(source, "node:fs/promises", ["rename"])
-    source, _ = _ensure_named_imports(source, "node:fs", ["existsSync"])
-    if added:
-        print("session: added imports %s" % ", ".join(added))
-
+    old_guard = "if ((code === 'EACCES' || code === 'EPERM') && !existsSync(finalPath)) {"
+    new_guard = "if (code === 'EACCES' || code === 'EPERM') {"
     original_block = (
         "\t\tlet linked = false;\n"
         "\t\ttry {\n"
@@ -837,14 +923,18 @@ def patch_session_link_fallback(payload):
     patched_block = (
         "\t\tlet linked = false;\n"
         "\t\ttry {\n"
-        "\t\t\t// ANDROID LINK FALLBACK: hardened OEM ROMs deny hardlink(2) in app\n"
-        "\t\t\t// data dirs; publish via rename() when the dest is absent.\n"
+        "\t\t\t// ANDROID LINK FALLBACK: hardened OEM ROMs deny hardlink(2) in\n"
+        "\t\t\t// app data dirs UNCONDITIONALLY — EACCES regardless of whether\n"
+        "\t\t\t// the destination exists — so the fallback renames on EACCES/\n"
+        "\t\t\t// EPERM even then. rename(2) replaces an existing destination,\n"
+        "\t\t\t// which on the single-process mobile host (the lease holder is\n"
+        "\t\t\t// the only writer) publishes exactly the newer generation.\n"
         "\t\t\ttry {\n"
         "\t\t\t\tawait link(tmp, finalPath);\n"
         "\t\t\t\tlinked = true;\n"
         "\t\t\t} catch (linkError) {\n"
         "\t\t\t\tconst code = linkError && linkError.code;\n"
-        "\t\t\t\tif ((code === 'EACCES' || code === 'EPERM') && !existsSync(finalPath)) {\n"
+        "\t\t\t\tif (code === 'EACCES' || code === 'EPERM') {\n"
         "\t\t\t\t\tawait rename(tmp, finalPath);\n"
         "\t\t\t\t\tlinked = true;\n"
         "\t\t\t\t} else {\n"
@@ -855,12 +945,60 @@ def patch_session_link_fallback(payload):
         "\t\t\tif (!linked) await rm(tmp, { force: true });\n"
         "\t\t}\n"
     )
-    if original_block not in source:
-        raise SystemExit("session-persistence-jsonl publish block drifted; update patch_session_link_fallback")
-    source = source.replace(original_block, patched_block)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(source)
-    print("patched session link->rename fallback")
+
+    targets = []
+    seen_real = set()
+    nm_root = os.path.join(payload, "node_modules")
+    for dirpath, dirs, files in os.walk(nm_root):
+        # os.walk does not follow symlinked directories by default, so pnpm's
+        # junction entries are not double-visited; each REAL copy is seen once.
+        if os.path.basename(dirpath) != "dsh-session-persistence-jsonl":
+            continue
+        if os.path.basename(os.path.dirname(dirpath)) != "@deepseek-ai":
+            continue
+        candidate = os.path.join(dirpath, "lib", "index.js")
+        if not os.path.isfile(candidate):
+            continue
+        real = os.path.realpath(candidate)
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        targets.append(candidate)
+    if not targets:
+        raise SystemExit(
+            "no dsh-session-persistence-jsonl lib/index.js in the payload — "
+            "cannot patch the session link fallback"
+        )
+
+    for path in targets:
+        rel = os.path.relpath(path, payload)
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        if "ANDROID LINK FALLBACK" in source:
+            # Upgrade path: the first-generation fallback rethrew EACCES when
+            # the destination already existed (`&& !existsSync(finalPath)`),
+            # but this ROM class denies link(2) unconditionally, so a
+            # same-session retry (dest present from the first publish)
+            # surfaced the raw EACCES.
+            if old_guard in source:
+                source = source.replace(old_guard, new_guard)
+                with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(source)
+                print(f"session link fallback upgraded (rename on EACCES even when dest exists): {rel}")
+            else:
+                print(f"session link fallback already patched: {rel}")
+            continue
+        source, added = _ensure_named_imports(source, "node:fs/promises", ["rename"])
+        source, _ = _ensure_named_imports(source, "node:fs", ["existsSync"])
+        if original_block not in source:
+            raise SystemExit(
+                f"session-persistence-jsonl publish block drifted ({rel}); "
+                "update patch_session_link_fallback"
+            )
+        source = source.replace(original_block, patched_block)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(source)
+        print(f"patched session link->rename fallback: {rel}")
 
 
 def patch_fs_local_write_link_fallback(payload):
@@ -1647,6 +1785,9 @@ def main():
     # 0.2.x profile resolution needs Node internals; the native addon has no
     # android build, but the launcher runs with --expose-internals.
     patch_app_boot_require_builtin(payload)
+    # The session lease's flock entry rejects platform=android outright and
+    # session writes die; stub it single-process like upstream's browser worker.
+    patch_node_addon_system_flock(payload)
     # A port plugin importing a removed upstream export kills the entire boot at
     # ESM instantiation, so verify the import contract at build time.
     assert_plugin_imports_resolvable(payload)

@@ -155,6 +155,32 @@
 （来源即 plugins/ 目录，无手工行可遗留）；设备 profile 里遗留的 `plugin-toggles.json` 为惰性旧状态。
 端口插件剩 5 个（vision-bridge + DSH_ANDROID_PLUGIN_ROOTS 的 4 个）。
 
+**GUI/会话轮（真机 CDP 实证修复，2026-11-30）**：
+
+1. **设置只见"通用设置"**：0.1.5 时代的 app 侧窄屏覆盖层（res/raw/mobile_overrides.css）的
+   `nav > div:first-child { display:none }` 在 0.2.x 新设置弹窗里命中的是分区列表本身 → 七个分区
+   全部隐藏。覆盖层整体退役（上游已自带 767px 以下横滑 Tab 布局）；顺带修掉连带删掉
+   `setWebViewClient` 的白屏回归（0.2.x 对 token URL 回 303+cookie，无显式 client 不在视图内跟随）。
+2. **会话写入报 `flock is not supported on android-arm64`**：`node-addon-system/flock` 在
+   platform=android 直接抛错，session-persistence-jsonl 的写租约依赖它。安卓单 node 进程，
+   跨进程互斥无意义——照上游浏览器 worker 的同款先例桩化为立即成功（`patch_node_addon_system_flock`）。
+3. **flock 修完暴露 link 二层**：租约拿到后 v4 代发布 `link(tmp → session.v4.jsonl.zstd)` 仍 EACCES。
+   rc.2 的 rename 回退带 `&& !existsSync(finalPath)` 守卫——本 ROM **无条件拒 link(2)**（与目标存在
+   与否无关），同会话第二次物化（重试）时目标已在，守卫把裸 EACCES 重抛。改为 EACCES/EPERM 无条件
+   rename（rename 替换已有目标；单进程租户下即发布最新代）。
+4. **⭐ 多真实拷贝教训**：pnpm 11 deploy 把直接依赖物化为顶层真实目录、传递依赖留 .pnpm 库真实文件——
+   同一包可能存在**两份独立真实拷贝**（本例 session-persistence-jsonl 与 node-addon-system 各两份），
+   loader 可能经任一路径命中。"只补先命中的一份"会留下未补丁拷贝在设备上随机命中。`patch_session_link_fallback`
+   与 `patch_node_addon_system_flock` 均改为 walk 全部真实拷贝（realpath 去重、fail-loud on 零命中）。
+5. **设置"权限"行 404**：presets 客户端半边（`ui-permission`）独立于宿主行挂载，宿主被禁后其
+   catalog RPC 404、设置页渲染裸网关错误 → overlay 追加禁用（安卓只有固定 danger-full-access）。
+
+诊断资产：`scripts/device-gui-smoke.mjs`（驱手机 WebView 走 侧边栏→更多→设置，断言分区几何/告警）、
+`scripts/cdp-device.mjs`/`cdp-eval.mjs`（CDP 单发求值）、`scripts/inspect-payload-dep.js`（载荷内
+依赖解析审计）。MainActivity debug 构建开启 WebView 内容调试。真机终验：四预设 session/create 全 OK；
+GUI 发消息 → 新会话物化 `session.v4.jsonl.zstd` 落盘、零 flock/link 错，回合以预期的 AUTH 401 收尾
+（探针 key）。设置七分区几何全在、无告警。
+
 ### 0.1.5-rc.2 升级实测（2026-09-18）：哪些漂移了、为什么
 
 从 0.1.1-rc.2（fork 基线）跳到 0.1.5-rc.2，**预检报告 5 处漂移**，全部已重推导：
