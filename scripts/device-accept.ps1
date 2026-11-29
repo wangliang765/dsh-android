@@ -84,7 +84,7 @@ $urlLine = ($logNow -split "`n" | Select-String 'dsh web: http' | Select-Object 
 $token = ''
 if ($urlLine -match 'token=([\w\-]+)') { $token = $Matches[1] }
 Write-Host "   token: $(if ($token) { $token.Substring(0, 8) + '…' } else { '(NOT FOUND)' })"
-foreach ($path in '/', '/dsh-plugin-toggle/list') {
+foreach ($path in '/') {
   try {
     $uri = if ($token) { "http://127.0.0.1:18080${path}?token=$token" } else { "http://127.0.0.1:18080$path" }
     $r = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 25
@@ -119,7 +119,7 @@ $checks = @{
   # 0.2.x moved shipped preset compositions into the web-app bundle's
   # presets/*.patch.yml (the dsh-agent-presets package is gone).
   'terminal row disabled in presets' = "grep -rc 'android: pty allocation\|android: node-pty' files/runtime/node_modules/@deepseek-ai/dsh-web-app/presets"
-  'launcher manifest keeps its dependency closure (0.2.x BFS root)' = "grep -c '@dsh-external/dsh-plugin-toggle' files/runtime/package.json"
+  'launcher manifest keeps its dependency closure (0.2.x BFS root)' = "grep -c '@dsh-external/dsh-vision-bridge' files/runtime/package.json"
 }
 foreach ($k in $checks.Keys) {
   $out = & $Adb shell "run-as dev.dsh.spike sh -c `"$($checks[$k])`"" 2>&1

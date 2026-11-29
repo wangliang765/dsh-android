@@ -291,9 +291,12 @@ def phase_a(repo: str, ref: str) -> None:
     else:
         record(INFO, "A10 plugins", "packages/boot/app-boot/src/profile.ts not in tree (moved?)")
 
-    # A11 -- is there a first-party out-of-tree plugin path to replace our hack?
+    # A11 -- first-party plugin-manager. The port's dsh-plugin-toggle (a web UI
+    # for hot-toggling loader entries) existed because upstream had no plugin
+    # manager; since it shipped one (plus the Plugins page), the toggle has
+    # been retired from plugins/ and is no longer mounted.
     if any(f.startswith("packages/boot/plugin-manager/") for f in files):
-        record(INFO, "A11 pmgr", "first-party plugin-manager present; consider retiring dsh-plugin-toggle")
+        record(INFO, "A11 pmgr", "first-party plugin-manager present; dsh-plugin-toggle retired (covered upstream)")
 
 
 # --------------------------------------------------------------------------

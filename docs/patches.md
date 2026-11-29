@@ -149,6 +149,12 @@
 触发 v0→…→v4 迁移。两个诊断探针入库：`assembly/device-resolution-probe.mjs`（打印解析表）、
 `assembly/device-session-probe.mjs`（读旧会话格式版本）。
 
+**后续清理：`dsh-plugin-toggle` 退役**。它是上游尚无插件管理器时代的端口自有热启停 UI；0.2.x 第一方
+`plugin-manager` + 插件管理页（`ui-plugin-manager` 行）完全覆盖其职能，preflight A11 亦早已提示。
+`plugins/dsh-plugin-toggle/` 移除，`install_user_plugins` 的清单注册与挂载行随之自动消失
+（来源即 plugins/ 目录，无手工行可遗留）；设备 profile 里遗留的 `plugin-toggles.json` 为惰性旧状态。
+端口插件剩 5 个（vision-bridge + DSH_ANDROID_PLUGIN_ROOTS 的 4 个）。
+
 ### 0.1.5-rc.2 升级实测（2026-09-18）：哪些漂移了、为什么
 
 从 0.1.1-rc.2（fork 基线）跳到 0.1.5-rc.2，**预检报告 5 处漂移**，全部已重推导：

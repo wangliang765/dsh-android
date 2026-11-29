@@ -2,17 +2,6 @@
 # source of truth: <repo>/plugins/* and dirs under DSH_ANDROID_PLUGIN_ROOTS
 # with @dsh-external/* names. Each plugin's own cordis.patch.yml supplies the
 # row, with port-owned deployment config merged on top (PORT_ROW_OVERRIDES).
-# --- @dsh-external/dsh-plugin-toggle (from its cordis.patch.yml)
-- insert:
-  - id: plugin-toggle
-    name: '@dsh-external/dsh-plugin-toggle'
-    inject:
-      loader:
-        await: true
-      webServer: true
-    config:
-      control: true
-
 # --- @dsh-external/dsh-vision-bridge (generated minimal row)
 - insert:
   - id: dsh-vision-bridge

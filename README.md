@@ -24,8 +24,8 @@ docs/
 patches/
   android.patch.yml  装配层覆盖：bash-sandbox→bash-local 完整换栈等
 plugins/             ⭐ 端口自有插件（@dsh-external/* 作用域）——上游升级不会孤立它们
-  dsh-plugin-toggle/   浏览器热启停 loader 条目（自带 cordis.patch.yml 声明挂载契约）
   dsh-vision-bridge/   analyze_image 工具（文本模型"长眼睛"）
+  （dsh-plugin-toggle 已退役：0.2.x 上游第一方 plugin-manager + 插件管理页覆盖其职能）
 android-app/         Java 壳（FGS / WebView / BridgeServer）——仅 3 个文件
 assembly/            装配链核心：androidize_payload.py、sharp-shim、验收驱动脚本
   preflight_upstream.py  ⭐ 升级漂移预检（秒级，构建前跑）

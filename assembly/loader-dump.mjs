@@ -81,7 +81,6 @@ if (stderr.includes('skipping profile bundle')) failures.push('bundle-skip warni
 const mustHave = [
   'bash-local',
   'directory-picker-browse',
-  '@dsh-external/dsh-plugin-toggle',
   '@dsh-external/dsh-vision-bridge',
 ];
 for (const needle of mustHave) {

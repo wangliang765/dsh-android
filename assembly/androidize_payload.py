@@ -1279,6 +1279,21 @@ def install_user_plugins(payload):
         print(f"copied user plugin {pkg_name} -> {dst}")
         vendor_missing_runtime_deps(src_dir, nm, pkg_name)
 
+    # Prune RETIRED plugins: install_user_plugins overwrites the plugins it
+    # copies but never removed the ones a previous build had put in place, so
+    # a retired plugin kept shipping (stale node_modules copy + a launcher
+    # manifest dependency that no longer matches any source). dsh-plugin-toggle
+    # is the live example — its removal left both behind.
+    ext_root = os.path.join(nm, "@dsh-external")
+    # `copied` holds full scoped names; the node_modules dirs use the short form.
+    full_names = set(copied)
+    short_names = {full_name.split("/")[-1] for full_name in copied}
+    if os.path.isdir(ext_root):
+        for name in sorted(os.listdir(ext_root)):
+            if name not in short_names:
+                _shutil.rmtree(os.path.join(ext_root, name))
+                print(f"pruned retired port plugin @dsh-external/{name}")
+
     # Register every copied plugin in the LAUNCHER manifest — the root of the
     # runtime resolution's installation-scope dependency walk since 0.2.x
     # (app-boot collectInstallationScopePackages reads lib/bin.js ->
@@ -1294,6 +1309,11 @@ def install_user_plugins(payload):
         if deps.get(name) != "*":
             deps[name] = "*"
             changed = True
+    for name in sorted(list(deps)):
+        if name.startswith("@dsh-external/") and name not in full_names:
+            del deps[name]
+            changed = True
+            print(f"unregistered retired port plugin from launcher manifest: {name}")
     if changed:
         with open(app_manifest_path, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(manifest, handle, indent=2)
