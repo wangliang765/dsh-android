@@ -26,9 +26,10 @@ patches/
   android.patch.yml  装配层覆盖：bash-sandbox→bash-local 完整换栈等
 plugins/             ⭐ 端口自有插件（@dsh-external/* 作用域）——上游升级不会孤立它们
   dsh-vision-bridge/   analyze_image 工具（文本模型"长眼睛"）
-  （android-bridge-tools 源码在同级仓库 E:\code\android-bridge-tools，经
-   DSH_ANDROID_PLUGIN_ROOTS 装配；M2 的 17 个桥接工具 + M5 的 9 个设备操控工具
-   + M6 的 11 个（通知等待/媒体/日历/邮件/分享文件/编辑器/条件等待/SAF 工作区）都在里面）
+  android-bridge-tools/ 37 个 Android 工具（M2 桥接 17 + M5 设备操控 9 + M6 11：
+                     通知等待/媒体/日历/邮件/分享文件/编辑器/条件等待/SAF 工作区）
+                     ★ 仓库内副本即构建源；`E:\code\android-bridge-tools` 仅为
+                     可选开发工作副本，构建时同名外部包会被跳过
   （dsh-plugin-toggle 已退役：0.2.x 上游第一方 plugin-manager + 插件管理页覆盖其职能）
 android-app/         Java 壳 8 个文件：FGS/WebView/BridgeServer + M5 的
                      DshA11yService/A11yBridge/ShizukuShell/DeviceGate/GateReceiver

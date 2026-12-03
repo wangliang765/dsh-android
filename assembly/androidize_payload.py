@@ -1393,6 +1393,12 @@ def install_user_plugins(payload):
         raise SystemExit(f"port plugin directory missing: {repo_plugins}")
 
     for pkg_dir, full_name in discover_external_plugins():
+        if any(name == full_name for _dir, _short, name in sources):
+            # The port's own plugins/ copy is canonical; an out-of-tree working
+            # copy of the same package (sibling dev repo) must not override it,
+            # or a rebuild silently ships whatever the working copy holds.
+            print(f"skipping out-of-tree duplicate {full_name} (provided by plugins/)")
+            continue
         sources.append((pkg_dir, full_name.split("/")[-1], full_name))
 
     if not sources:

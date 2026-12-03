@@ -1,0 +1,18 @@
+{
+  "name": "@dsh-external/android-bridge-tools",
+  "version": "0.1.0",
+  "description": "Model-facing Android native capabilities over the app's loopback Bridge: notifications, clipboard, share sheet, SAF file picker, device info.",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2"
+  }
+}
