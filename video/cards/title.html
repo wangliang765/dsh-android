@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="_style.css">
+<style>
+  .wrap { align-items: flex-start; }
+  .logo { display: flex; align-items: baseline; gap: 26px; }
+  .logo .name { font-size: 132px; font-weight: 800; letter-spacing: -2px; }
+  .logo .name .dash { color: var(--accent); }
+  .logo .tag { font-size: 40px; color: var(--dim); }
+  .quote {
+    font-size: 42px; line-height: 1.5; color: var(--text);
+    border-left: 6px solid var(--accent); padding-left: 30px;
+  }
+  .quote b { color: var(--ok); }
+</style>
+</head>
+<body>
+  <div class="card wrap">
+    <div class="kicker">Android Port · Open Source</div>
+    <div class="logo">
+      <div class="name">dsh<span class="dash">-</span>android</div>
+      <div class="tag">DeepSeek Harness 安卓移植</div>
+    </div>
+    <div class="quote">
+      把 Node 24 运行时、agent 循环、Web GUI 全部塞进一个 APK，<br>
+      工具调用在手机本机<b>真实执行</b>。
+    </div>
+    <div class="badges">
+      <div class="badge accent">上游源码零分叉</div>
+      <div class="badge ok">真机验收 RMX3888 · Android 16</div>
+      <div class="badge">Node 24.18.0</div>
+      <div class="badge">17 个安卓工具</div>
+    </div>
+  </div>
+</body>
+</html>

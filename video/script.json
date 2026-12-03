@@ -1,0 +1,252 @@
+{
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "crf": 18,
+  "preset": "medium",
+  "repo": "https://github.com/wangliang765/dsh-android",
+  "layout": {
+    "panelX": 80,
+    "panelW": 1210,
+    "phone": { "x": 1342, "y": 72, "w": 486, "h": 864 },
+    "phoneFrame": { "x": 1330, "y": 60, "w": 510, "h": 888, "radius": 34 },
+    "subBandY": 948,
+    "subBandH": 132
+  },
+  "bgm": "assets/bgm.mp3",
+  "bgmVolume": 0.16,
+  "segments": [
+    {
+      "id": "S01",
+      "kind": "shot",
+      "clip": "raw/shot01-hook.mp4",
+      "duration": 10,
+      "panel": {
+        "kicker": "真机 · realme RMX3888 · Android 16",
+        "title": "手机本地跑完整 AI Agent",
+        "bullets": ["不是投屏，不是云容器，不是模拟器", "Node 24 运行时 + agent 循环 + Web GUI 全在手机里", "下面是它刚跑的命令"],
+        "code": ["$ uname -m", "aarch64"]
+      },
+      "subs": [
+        { "t": 0, "d": 5, "text": "这条命令，跑在一台真机上——不是投屏，不是云容器" },
+        { "t": 5, "d": 5, "text": "Node 24 与完整 agent 循环，全部在手机本地运行" }
+      ]
+    },
+    {
+      "id": "S02",
+      "kind": "card",
+      "card": "title",
+      "duration": 8,
+      "subs": [{ "t": 0, "d": 8, "text": "dsh-android：把 DeepSeek Harness 移植成独立安卓 APK" }]
+    },
+    {
+      "id": "S03",
+      "kind": "shot",
+      "clip": "raw/shot02-launch.mp4",
+      "duration": 13,
+      "panel": {
+        "kicker": "独立 APK",
+        "title": "装上就是一个 App",
+        "bullets": ["FGS 前台服务保活", "WebView 承载本地 dsh web GUI", "node ELF 从 jniLibs 投放执行"],
+        "code": ["ProcessBuilder → libnode_dsh.so"]
+      },
+      "subs": [
+        { "t": 0, "d": 6, "text": "装完点开就能用：前台服务保活，GUI 由本地 WebView 承载" },
+        { "t": 6, "d": 7, "text": "全程没有电脑参与，手机上自成一个运行时" }
+      ]
+    },
+    {
+      "id": "S04",
+      "kind": "shot",
+      "clip": "raw/shot03-bash.mp4",
+      "duration": 13,
+      "panel": {
+        "kicker": "工具面 · bash / fs",
+        "title": "工具调用在本机真实执行",
+        "bullets": ["bash 真实执行", "落盘文件与 bash 输出逐字节一致", "write 与 edit 都可用"],
+        "code": ["pwd → /data/data/dev.dsh.spike/files/workspace"]
+      },
+      "subs": [
+        { "t": 0, "d": 7, "text": "让它建个文件再读出来——bash 与文件读写都是真实系统调用" },
+        { "t": 7, "d": 6, "text": "落盘内容和 bash 输出逐字节一致" }
+      ]
+    },
+    {
+      "id": "S05",
+      "kind": "shot",
+      "clip": "raw/shot04-storage.mp4",
+      "duration": 13,
+      "panel": {
+        "kicker": "工具面 · 真实存储",
+        "title": "读的是真实手机存储",
+        "bullets": ["/sdcard 可浏览可读写", "df -h 拿到真实容量"],
+        "code": ["MANAGE_EXTERNAL_STORAGE"]
+      },
+      "subs": [
+        { "t": 0, "d": 7, "text": "它读的是 /sdcard 上真实的目录和容量" },
+        { "t": 7, "d": 6, "text": "不是沙盒里伪造的那套文件系统" }
+      ]
+    },
+    {
+      "id": "S06",
+      "kind": "shot",
+      "clip": "raw/shot05-websearch.mp4",
+      "duration": 13,
+      "panel": {
+        "kicker": "工具面 · web_search",
+        "title": "联网检索带回真实来源",
+        "bullets": ["检索结果附引用链接", "模型先查资料再回答"],
+        "code": []
+      },
+      "subs": [
+        { "t": 0, "d": 7, "text": "联网检索同样走通，结果带真实来源链接" },
+        { "t": 7, "d": 6, "text": "模型能自己查证，而不是凭记忆瞎猜" }
+      ]
+    },
+    {
+      "id": "S07",
+      "kind": "shot",
+      "clip": "raw/shot06-image.mp4",
+      "duration": 15,
+      "panel": {
+        "kicker": "最硬的一条",
+        "title": "图像理解也活着",
+        "bullets": ["bionic 加载不了 libvips 原生绑定", "sharp → 纯 JS 像素管线：jpeg-js / pngjs / omggif", "19 例像素级测试全部通过"],
+        "code": ["sharp-shim"]
+      },
+      "subs": [
+        { "t": 0, "d": 6, "text": "这条最难：sharp 依赖的 libvips 原生绑定在安卓上根本加载不了" },
+        { "t": 6, "d": 5, "text": "于是换成一整套纯 JS 像素管线" },
+        { "t": 11, "d": 4, "text": "read_image 照样能跑，看图像素级对得上" }
+      ]
+    },
+    {
+      "id": "S08",
+      "kind": "shot",
+      "clip": "raw/shot07-clipboard.mp4",
+      "duration": 12,
+      "panel": {
+        "kicker": "Bridge v1 · 系统能力",
+        "title": "系统能力 = 模型可调用的工具",
+        "bullets": ["手写 HTTP/1.1 loopback JSON 服务", "结构化错误契约，拒绝路径干净"],
+        "code": ["127.0.0.1:3081"]
+      },
+      "subs": [
+        { "t": 0, "d": 6, "text": "更关键的是：系统能力被包装成了模型能调用的工具" },
+        { "t": 6, "d": 6, "text": "剪贴板写入后长按粘贴，内容完全一致" }
+      ]
+    },
+    {
+      "id": "S09",
+      "kind": "shot",
+      "clip": "raw/shot08-notify.mp4",
+      "duration": 12,
+      "panel": {
+        "kicker": "系统能力",
+        "title": "通知 / 剪贴板 / 分享 / SAF",
+        "bullets": ["真实系统通知弹出", "分享面板与文件选择器", "权限被拒时结构化告知，不假装成功"],
+        "code": []
+      },
+      "subs": [
+        { "t": 0, "d": 6, "text": "发通知、拉分享面板，都是真实的系统调用" },
+        { "t": 6, "d": 6, "text": "权限被拒时不会假装成功，而是把原因如实交给模型" }
+      ]
+    },
+    {
+      "id": "S10",
+      "kind": "shot",
+      "clip": "raw/shot10-launchapp.mp4",
+      "duration": 11,
+      "panel": {
+        "kicker": "设备操控",
+        "title": "模型能操作你的手机",
+        "bullets": ["launch_app 拉起任意已装应用", "17 个安卓工具注册在工具面"],
+        "code": []
+      },
+      "subs": [
+        { "t": 0, "d": 6, "text": "它能真的操作手机——比如帮你打开系统设置" },
+        { "t": 6, "d": 5, "text": "17 个安卓工具已经注册进工具面" }
+      ]
+    },
+    {
+      "id": "S11",
+      "kind": "shot",
+      "clip": "raw/shot11-hardware.mp4",
+      "duration": 12,
+      "panel": {
+        "kicker": "设备操控",
+        "title": "硬件开关也在工具面",
+        "bullets": ["手电筒真实亮灭", "音量真实变更"],
+        "code": []
+      },
+      "subs": [
+        { "t": 0, "d": 6, "text": "手电筒、音量这些硬件开关同样可被调用" },
+        { "t": 6, "d": 6, "text": "每一次都是结构化的结果，不是「我以为我做了」" }
+      ]
+    },
+    {
+      "id": "S12",
+      "kind": "shot",
+      "clip": "raw/shot09-applist.mp4",
+      "duration": 14,
+      "panel": {
+        "kicker": "诚实清单",
+        "title": "连厂商 ROM 的闸门也如实上报",
+        "bullets": ["ColorOS 在清单权限之上再加一层 appops 闸", "返回 visibilityRestricted + 引导提示", "由模型转述给用户，而不是假装成功"],
+        "code": ["QUERY_ALL_PACKAGES"]
+      },
+      "subs": [
+        { "t": 0, "d": 7, "text": "ColorOS 会在清单权限之上再加一道 appops 闸门" },
+        { "t": 7, "d": 7, "text": "项目选择如实上报并让模型引导用户开启——而不是假装成功" }
+      ]
+    },
+    {
+      "id": "S13",
+      "kind": "card",
+      "card": "hard",
+      "duration": 18,
+      "subs": [
+        { "t": 0, "d": 5, "text": "真正的难点，在这六条硬约束上" },
+        { "t": 5, "d": 6, "text": "安卓没有可用的内核沙盒，每个 shell 调用都会 fail-closed 拒绝" },
+        { "t": 11, "d": 7, "text": "targetSdk ≥ 29 禁止从可写存储执行二进制，于是走 jniLibs 投放；加固 ROM 连 hardlink 都拒，靠 link→rename 回退补丁兜住" }
+      ]
+    },
+    {
+      "id": "S14",
+      "kind": "shot",
+      "clip": "raw/shot12-repo.mp4",
+      "optional": true,
+      "mock": false,
+      "duration": 12,
+      "panel": {
+        "kicker": "开源",
+        "title": "github.com/wangliang765/dsh-android",
+        "bullets": ["上游源码零分叉，补丁锚点漂移就报错", "docs/ 里有完整排障史与验收证据"],
+        "code": []
+      },
+      "subs": [
+        { "t": 0, "d": 6, "text": "项目已完整开源：上游源码一行不改，全部适配都是可重放的构建期补丁" },
+        { "t": 6, "d": 6, "text": "踩坑笔记、验收证据、升级 SOP 都在仓库里" }
+      ]
+    },
+    {
+      "id": "S15",
+      "kind": "card",
+      "card": "cta",
+      "duration": 16,
+      "subs": [
+        { "t": 0, "d": 5, "text": "整条链路已在真机上跑通并留下证据" },
+        { "t": 5, "d": 5, "text": "仓库地址在屏幕上，Issues 里欢迎提设备型号和想加的能力" },
+        { "t": 10, "d": 6, "text": "如果觉得有意思，一个 star 就是最大的支持：dsh-android" }
+      ]
+    },
+    {
+      "id": "S16",
+      "kind": "card",
+      "card": "boundary",
+      "optional": true,
+      "duration": 7,
+      "subs": [{ "t": 0, "d": 7, "text": "已知边界也写在 README 里：无内核沙盒、Keystore 迁移待做、WebP 编解码受限" }]
+    }
+  ]
+}

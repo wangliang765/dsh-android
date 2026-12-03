@@ -1,0 +1,20 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sub,Microsoft YaHei,52,&H00FFFFFF,&H000000FF,&H00101820,&H80000000,0,0,0,0,100,100,0,0,1,4,2,2,120,120,74,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Sub,,0,0,0,,这条命令，跑在一台真机上——不是投屏，不是云容器
+Dialogue: 0,0:00:05.00,0:00:10.00,Sub,,0,0,0,,Node 24 与完整 agent 循环，全部在手机本地运行
+Dialogue: 0,0:00:09.60,0:00:17.60,Sub,,0,0,0,,dsh-android：把 DeepSeek Harness 移植成独立安卓 APK
+Dialogue: 0,0:00:17.20,0:00:23.20,Sub,,0,0,0,,装完点开就能用：前台服务保活，GUI 由本地 WebView 承载
+Dialogue: 0,0:00:23.20,0:00:30.20,Sub,,0,0,0,,全程没有电脑参与，手机上自成一个运行时
+Dialogue: 0,0:00:29.80,0:00:36.80,Sub,,0,0,0,,让它建个文件再读出来——bash 与文件读写都是真实系统调用
+Dialogue: 0,0:00:36.80,0:00:42.80,Sub,,0,0,0,,落盘内容和 bash 输出逐字节一致

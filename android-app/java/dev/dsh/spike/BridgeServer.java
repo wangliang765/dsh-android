@@ -33,6 +33,11 @@ import org.json.JSONObject;
  * android.jar, so this parses the minimal request shape itself: one request
  * per connection (Connection: close), POST only, Content-Length bodies.
  * Every response body is {ok:true,...} or {ok:false,error,code}.
+ *
+ * M5 adds the device-control endpoints (/a11y/*, /shell/*) behind the
+ * process-local token in {@link DshService#bridgeToken}: loopback is reachable
+ * from every app on the device, and these grant screen-level and adb-level
+ * power.
  */
 public class BridgeServer {
     private static final String TAG = "dsh-bridge";
@@ -97,6 +102,7 @@ public class BridgeServer {
             }
             String path = requestLine.split(" ")[1];
             int contentLength = 0;
+            String tokenHeader = null;
             String line;
             while ((line = readLine(in)) != null && !line.isEmpty()) {
                 int colon = line.indexOf(':');
@@ -104,6 +110,8 @@ public class BridgeServer {
                     String name = line.substring(0, colon).trim().toLowerCase(java.util.Locale.US);
                     if ("content-length".equals(name)) {
                         try { contentLength = Integer.parseInt(line.substring(colon + 1).trim()); } catch (NumberFormatException ignored) {}
+                    } else if ("x-dsh-bridge-token".equals(name)) {
+                        tokenHeader = line.substring(colon + 1).trim();
                     }
                 }
             }
@@ -119,9 +127,14 @@ public class BridgeServer {
                 off += read;
             }
             JSONObject req = new JSONObject(off > 0 ? new String(bodyBytes, StandardCharsets.UTF_8) : "{}");
-            dispatch(socket, path, req);
+            dispatch(socket, path, req, tokenHeader);
         } catch (org.json.JSONException je) {
             safeRespond(socket, 400, errStatic("bad json body: " + je.getMessage(), "BAD_JSON"));
+        } catch (SecurityException denied) {
+            // A permission the manifest never declared or the user has not
+            // granted: a structured denial the model can relay, not an internal error.
+            Log.w(TAG, "permission denied", denied);
+            safeRespond(socket, 200, errStatic(String.valueOf(denied.getMessage()), "PERMISSION_DENIED"));
         } catch (Throwable t) {
             Log.w(TAG, "request failed", t);
             safeRespond(socket, 500, errStatic(String.valueOf(t.getMessage()), "BRIDGE_INTERNAL"));
@@ -130,7 +143,21 @@ public class BridgeServer {
         }
     }
 
-    private void dispatch(Socket socket, String path, JSONObject req) throws Exception {
+    private void dispatch(Socket socket, String path, JSONObject req, String tokenHeader) throws Exception {
+        boolean gated = path.startsWith("/a11y/") || path.startsWith("/shell/")
+            || path.startsWith("/notify/") || path.startsWith("/media/")
+            || path.startsWith("/workspace/")
+            || path.equals("/share/file");
+        if (gated) {
+            // Constant-time compare: the token is a bearer credential for adb-level power.
+            String expected = DshService.bridgeToken;
+            if (expected == null || !java.security.MessageDigest.isEqual(
+                    expected.getBytes(StandardCharsets.UTF_8),
+                    String.valueOf(tokenHeader).getBytes(StandardCharsets.UTF_8))) {
+                respond(socket, 403, err("device-control endpoints require the bridge token", "UNAUTHORIZED"));
+                return;
+            }
+        }
         switch (path) {
             case "/notify":
                 handleNotify(socket, req); return;
@@ -166,8 +193,55 @@ public class BridgeServer {
                 handleDial(socket, req); return;
             case "/alarm/set":
                 handleAlarm(socket, req); return;
+            case "/calendar/insert":
+                handleCalendarInsert(socket, req); return;
+            case "/email/compose":
+                handleEmailCompose(socket, req); return;
+            case "/share/file":
+                handleShareFile(socket, req); return;
+
+            // ── M6 SAF workspace (token required, see above) ─────────────
+            case "/workspace/pick":
+                handleWorkspacePick(socket, req); return;
+            case "/workspace/list":
+                handleWorkspaceList(socket, req); return;
+            case "/workspace/read":
+                handleWorkspaceRead(socket, req); return;
+            case "/workspace/write":
+                handleWorkspaceWrite(socket, req); return;
+
+            // ── M6 notification access (token required, see above) ───────
+            case "/notify/wait":
+                NotifyBridge.wait(owner, socket, req); return;
+            case "/media/control":
+                NotifyBridge.media(owner, socket, req); return;
+
+            // ── M5 device control (token required, see above) ─────────────
+            case "/a11y/status":
+                A11yBridge.status(owner, socket, req); return;
+            case "/a11y/tree":
+                A11yBridge.tree(owner, socket, req); return;
+            case "/a11y/click":
+                A11yBridge.click(owner, socket, req); return;
+            case "/a11y/set_text":
+                A11yBridge.setText(owner, socket, req); return;
+            case "/a11y/scroll":
+                A11yBridge.scroll(owner, socket, req); return;
+            case "/a11y/gesture":
+                A11yBridge.gesture(owner, socket, req); return;
+            case "/a11y/key":
+                A11yBridge.key(owner, socket, req); return;
+            case "/a11y/screenshot":
+                A11yBridge.screenshot(owner, socket, req); return;
+            case "/a11y/editor_action":
+                A11yBridge.editorAction(owner, socket, req); return;
+            case "/a11y/wait":
+                A11yBridge.waitFor(owner, socket, req); return;
+            case "/shell/run":
+                ShizukuShell.run(owner, socket, req); return;
+
             case "/health":
-                respond(socket, 200, okObj().put("service", "android-bridge").put("version", 2)); return;
+                respond(socket, 200, okObj().put("service", "android-bridge").put("version", 5)); return;
             default:
                 respond(socket, 404, err("unknown endpoint " + path, "UNKNOWN_ENDPOINT"));
         }
@@ -511,22 +585,34 @@ public class BridgeServer {
         respond(socket, 200, okObj().put("vibrated", true).put("durationMs", ms));
     }
 
-    /** Set screen brightness 0-100 (manual mode); restores auto when asked. */
+    /**
+     * Set screen brightness 1-100 (manual mode), or restore auto when asked.
+     * WRITE_SETTINGS is special app access: declared in the manifest AND granted
+     * by the user, so the grant is checked and named instead of surfacing as an
+     * internal error.
+     */
     private void handleBrightness(Socket socket, JSONObject req) throws Exception {
+        boolean auto = req.optBoolean("auto", false);
+        Integer percent = null;
+        if (!auto) {
+            // Validate before touching anything: a missing percent used to clamp to 1.
+            int raw = req.optInt("percent", -1);
+            if (raw < 1 || raw > 100) { respond(socket, 200, err("percent (1-100) is required unless auto:true", "BAD_ARGS")); return; }
+            percent = raw;
+        }
+        if (!android.provider.Settings.System.canWrite(owner)) {
+            respond(socket, 200, err(
+                "WRITE_SETTINGS not granted; the user must allow \"修改系统设置\" for DSH under Settings → Apps → DSH",
+                "WRITE_SETTINGS_DENIED"));
+            return;
+        }
         android.provider.Settings.System.putInt(owner.getContentResolver(),
             android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
-            android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
-        Integer percent = null;
-        boolean auto = req.optBoolean("auto", false);
+            auto ? android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
+                 : android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
         if (!auto) {
-            percent = Math.max(1, Math.min(100, req.optInt("percent", -1)));
-            if (percent < 0) { respond(socket, 200, err("percent (1-100) or auto:true is required", "BAD_ARGS")); return; }
             android.provider.Settings.System.putInt(owner.getContentResolver(),
                 android.provider.Settings.System.SCREEN_BRIGHTNESS, percent * 255 / 100);
-        } else {
-            android.provider.Settings.System.putInt(owner.getContentResolver(),
-                android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
-                android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC);
         }
         respond(socket, 200, okObj().put("applied", true).putOpt("percent", percent == null ? null : percent).put("auto", auto));
     }
@@ -569,16 +655,245 @@ public class BridgeServer {
         respond(socket, 200, okObj().put("scheduled", true).put("kind", seconds > 0 ? "timer" : "alarm").put("label", label));
     }
 
+    // ── M6 typed intents ─────────────────────────────────────────────────
+
+    /**
+     * Open the calendar's event editor pre-filled (ACTION_INSERT). Nothing is
+     * saved here — the user reviews and saves in the calendar app, which is the
+     * only public API; a silent write would need a calendar provider grant.
+     */
+    private void handleCalendarInsert(Socket socket, JSONObject req) throws Exception {
+        String title = req.optString("title", "").trim();
+        if (title.isEmpty()) { respond(socket, 200, err("title is required", "BAD_ARGS")); return; }
+        long startMs = req.optLong("startMs", 0L);
+        if (startMs <= 0) {
+            respond(socket, 200, err("startMs (epoch milliseconds) is required", "BAD_ARGS"));
+            return;
+        }
+        long endMs = req.optLong("endMs", startMs + 3_600_000L);
+        if (endMs <= startMs) {
+            respond(socket, 200, err("endMs must be after startMs", "BAD_ARGS"));
+            return;
+        }
+        Intent insert = new Intent(Intent.ACTION_INSERT)
+            .setData(android.provider.CalendarContract.Events.CONTENT_URI)
+            .putExtra(android.provider.CalendarContract.Events.TITLE, title)
+            .putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
+            .putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, endMs)
+            .putExtra(android.provider.CalendarContract.Events.ALL_DAY, req.optBoolean("allDay", false));
+        String description = req.optString("description", "").trim();
+        String location = req.optString("location", "").trim();
+        if (!description.isEmpty()) insert.putExtra(android.provider.CalendarContract.Events.DESCRIPTION, description);
+        if (!location.isEmpty()) insert.putExtra(android.provider.CalendarContract.Events.EVENT_LOCATION, location);
+        insert.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (insert.resolveActivity(owner.getPackageManager()) == null) {
+            respond(socket, 200, err("no calendar app handles event inserts", "NO_CALENDAR_APP"));
+            return;
+        }
+        owner.startActivity(insert);
+        respond(socket, 200, okObj().put("opened", true)
+            .put("title", title).put("startMs", startMs).put("endMs", endMs)
+            .put("allDay", req.optBoolean("allDay", false)));
+    }
+
+    /**
+     * Open a mail compose draft (ACTION_SENDTO + mailto:). Only mail apps handle
+     * the scheme, and the draft is never auto-sent — EXTRA_TEXT is a body, not a
+     * send command.
+     */
+    private void handleEmailCompose(Socket socket, JSONObject req) throws Exception {
+        JSONArray to = req.optJSONArray("to");
+        JSONArray cc = req.optJSONArray("cc");
+        JSONArray bcc = req.optJSONArray("bcc");
+        int recipients = (to == null ? 0 : to.length()) + (cc == null ? 0 : cc.length())
+            + (bcc == null ? 0 : bcc.length());
+        if (recipients == 0) {
+            respond(socket, 200, err("at least one recipient in to/cc/bcc is required", "BAD_ARGS"));
+            return;
+        }
+        Intent mail = new Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:"));
+        if (to != null && to.length() > 0) mail.putExtra(Intent.EXTRA_EMAIL, strings(to));
+        if (cc != null && cc.length() > 0) mail.putExtra(Intent.EXTRA_CC, strings(cc));
+        if (bcc != null && bcc.length() > 0) mail.putExtra(Intent.EXTRA_BCC, strings(bcc));
+        String subject = req.optString("subject", "").trim();
+        String body = req.optString("body", "");
+        if (!subject.isEmpty()) mail.putExtra(Intent.EXTRA_SUBJECT, subject);
+        if (!body.isEmpty()) mail.putExtra(Intent.EXTRA_TEXT, body);
+        mail.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (mail.resolveActivity(owner.getPackageManager()) == null) {
+            respond(socket, 200, err("no mail app handles mailto:", "NO_MAIL_APP"));
+            return;
+        }
+        owner.startActivity(mail);
+        respond(socket, 200, okObj().put("opened", true)
+            .put("recipients", recipients).putOpt("subject", subject.isEmpty() ? null : subject));
+    }
+
+    /**
+     * Hand a file the user already picked to another app via ACTION_SEND. The
+     * file is served read-only through {@link PickedFileProvider}; the receiving
+     * app gets a one-shot read grant, never blanket access to the picked dir.
+     */
+    private void handleShareFile(Socket socket, JSONObject req) throws Exception {
+        String path = req.optString("path", "").trim();
+        if (path.isEmpty()) { respond(socket, 200, err("path is required (picked/<name>)", "BAD_ARGS")); return; }
+        if (path.startsWith("picked/")) path = path.substring("picked/".length());
+        if (path.contains("/") || path.contains("..")) {
+            respond(socket, 200, err("path must be a flat file name under picked/ (no subdirectories)", "BAD_ARGS"));
+            return;
+        }
+        File file = new File(new File(owner.getFilesDir(), "workspace/picked"), path);
+        if (!file.isFile()) {
+            respond(socket, 200, err("no picked file named " + path + "; run android_pick_file first", "FILE_NOT_FOUND"));
+            return;
+        }
+        String mime = req.optString("mimeType", "").trim();
+        if (mime.isEmpty()) {
+            int dot = path.lastIndexOf('.');
+            String ext = dot >= 0 ? path.substring(dot + 1).toLowerCase(java.util.Locale.ROOT) : "";
+            String guessed = ext.isEmpty() ? null
+                : android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            mime = guessed != null ? guessed : "application/octet-stream";
+        }
+        Uri uri = PickedFileProvider.uriFor(path);
+        String pkg = req.optString("packageName", "").trim();
+        Intent send = new Intent(Intent.ACTION_SEND)
+            .setType(mime)
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Intent launch;
+        if (!pkg.isEmpty()) {
+            java.util.List<android.content.pm.ResolveInfo> candidates =
+                owner.getPackageManager().queryIntentActivities(send, 0);
+            boolean found = false;
+            for (android.content.pm.ResolveInfo info : candidates) {
+                if (pkg.equals(info.activityInfo.packageName)) { found = true; break; }
+            }
+            if (!found) {
+                respond(socket, 200, err("package " + pkg + " does not accept " + mime + " files", "SHARE_TARGET_UNAVAILABLE"));
+                return;
+            }
+            send.setPackage(pkg);
+            owner.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            launch = send;
+        } else {
+            launch = Intent.createChooser(send, "Share file");
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        owner.startActivity(launch);
+        respond(socket, 200, okObj().put("shared", true)
+            .put("file", path).put("mimeType", mime)
+            .putOpt("packageName", pkg.isEmpty() ? null : pkg));
+    }
+
+    private static String[] strings(JSONArray array) throws org.json.JSONException {
+        String[] out = new String[array.length()];
+        for (int i = 0; i < array.length(); i++) out[i] = array.getString(i);
+        return out;
+    }
+
+    // ── M6 SAF workspace ─────────────────────────────────────────────────
+
+    /**
+     * ACTION_OPEN_DOCUMENT_TREE relay. The activity owns the picker result and
+     * stages the bound-grant JSON under files/picked/, exactly like pick_file;
+     * we poll for it here (the tool call blocks on the user's choice).
+     */
+    private void handleWorkspacePick(Socket socket, JSONObject req) throws Exception {
+        String treeId = "tree-" + Long.toHexString(System.currentTimeMillis());
+        File signalDir = new File(owner.getFilesDir(), "picked");
+        signalDir.mkdirs();
+        File signal = new File(signalDir, treeId + ".json");
+        signal.delete();
+
+        MainActivity.pendingTreeId = treeId;
+        Intent relay = new Intent(owner, MainActivity.class);
+        relay.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        relay.putExtra("dsh_tree", treeId);
+        owner.startActivity(relay);
+
+        long deadline = System.currentTimeMillis() + 120_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (signal.isFile()) {
+                byte[] bytes = Files.readAllBytes(signal.toPath());
+                signal.delete();
+                respondRaw(socket, 200, new String(bytes, StandardCharsets.UTF_8));
+                return;
+            }
+            try { Thread.sleep(500L); } catch (InterruptedException ie) { break; }
+        }
+        respond(socket, 200, err("directory picker timed out without a user choice", "WORKSPACE_PICK_TIMEOUT"));
+    }
+
+    private void handleWorkspaceList(Socket socket, JSONObject req) throws Exception {
+        try {
+            respond(socket, 200, WorkspaceStore.list(owner, req.optString("handle", "")));
+        } catch (BridgeServer.Refusal refusal) {
+            respond(socket, 200, err(refusal.getMessage(), refusal.code));
+        }
+    }
+
+    private void handleWorkspaceRead(Socket socket, JSONObject req) throws Exception {
+        int maxBytes = Math.max(1024, Math.min(WorkspaceStore.READ_CAP, req.optInt("maxBytes", 512 * 1024)));
+        try {
+            respond(socket, 200, WorkspaceStore.read(owner, req.optString("handle", ""),
+                req.optString("name", ""), maxBytes));
+        } catch (BridgeServer.Refusal refusal) {
+            respond(socket, 200, err(refusal.getMessage(), refusal.code));
+        }
+    }
+
+    private void handleWorkspaceWrite(Socket socket, JSONObject req) throws Exception {
+        try {
+            respond(socket, 200, WorkspaceStore.write(owner, req.optString("handle", ""),
+                req.optString("name", ""), req.optString("text", ""), req.optBoolean("overwrite", false)));
+        } catch (BridgeServer.Refusal refusal) {
+            respond(socket, 200, err(refusal.getMessage(), refusal.code));
+        }
+    }
+
     // ── plumbing ─────────────────────────────────────────────────────────
 
-    private static JSONObject okObj() throws Exception { return new JSONObject().put("ok", true); }
+    /**
+     * A refusal an endpoint raises on purpose: answered as the Bridge's
+     * structured {ok:false,error,code} so the model sees a code and a hint it
+     * can relay, never a 500.
+     */
+    static final class Refusal extends Exception {
+        final String code;
 
-    private static JSONObject err(String message, String code) throws Exception {
+        Refusal(String message, String code) {
+            super(message);
+            this.code = code;
+        }
+    }
+
+    /** The structured error for a gate verdict an endpoint may not proceed on. */
+    static Refusal gateRefusal(DeviceGate.Verdict verdict) {
+        switch (verdict) {
+            case DENY:
+                return new Refusal("用户拒绝了这次设备操控请求。不要自动重试；先问用户是否允许。", "GATE_DENIED");
+            case TIMEOUT:
+                return new Refusal("等待用户确认超时（60 秒）。请用户下拉通知栏，在 DSH 的确认通知上点「允许」或「开启」后重试；"
+                    + "如果通知是静默的，需要在系统通知设置里给 DSH 打开「悬浮通知」。", "GATE_TIMEOUT");
+            case UNAVAILABLE:
+                return new Refusal("DSH 的通知被系统关闭，无法向用户请求确认。请用户在系统设置里允许 DSH 显示通知后重试。",
+                    "GATE_NOTIFICATIONS_DISABLED");
+            case REVOKED:
+                return new Refusal("用户已停止设备操控。只有用户明确要求后才能再次发起。", "GATE_DISARMED");
+            default:
+                return new Refusal("设备操控未开启：用户需要在通知栏的 DSH 请求上点「开启」。", "GATE_DISARMED");
+        }
+    }
+
+    static JSONObject okObj() throws Exception { return new JSONObject().put("ok", true); }
+
+    static JSONObject err(String message, String code) throws Exception {
         return new JSONObject().put("ok", false).put("error", message).put("code", code);
     }
 
     /** Exception-free twin of {@link #err} for catch blocks. */
-    private static JSONObject errStatic(String message, String code) {
+    static JSONObject errStatic(String message, String code) {
         try { return err(message, code); } catch (Exception e) { return new JSONObject(); }
     }
 
@@ -597,7 +912,7 @@ public class BridgeServer {
         return buf.toString("UTF-8");
     }
 
-    private static void respond(Socket socket, int status, JSONObject body) throws IOException {
+    static void respond(Socket socket, int status, JSONObject body) throws IOException {
         respondRaw(socket, status, body.toString());
     }
 
@@ -612,7 +927,7 @@ public class BridgeServer {
         os.flush();
     }
 
-    private static void safeRespond(Socket socket, int status, JSONObject body) {
+    static void safeRespond(Socket socket, int status, JSONObject body) {
         try { respond(socket, status, body); } catch (IOException ignored) {}
     }
 

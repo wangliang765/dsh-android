@@ -3,9 +3,11 @@ package dev.dsh.spike;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
@@ -57,6 +59,14 @@ public class DshService extends Service {
     public static volatile String readyUrl;
     /** Last log lines for the activity status view. */
     public static volatile String tail = "";
+    /** Live service for {@link #syncControlAction}; null once destroyed. */
+    static volatile DshService instance;
+    /**
+     * Per-process bearer token for the Bridge's device-control endpoints
+     * (/a11y/*, /shell/*): handed to the node runtime through the environment
+     * and mirrored to files/bridge_token for adb-driven acceptance runs.
+     */
+    static volatile String bridgeToken;
 
     private Process process;
     /** API key passed through the start intent (headless test seam). */
@@ -72,6 +82,8 @@ public class DshService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
+        bridgeToken = newBridgeToken();
         startForegroundTyped();
         bridge = new BridgeServer(this);
         bridge.start();
@@ -88,6 +100,7 @@ public class DshService extends Service {
 
     @Override
     public void onDestroy() {
+        instance = null;
         if (bridge != null) bridge.stop();
         if (process != null) process.destroy();
         super.onDestroy();
@@ -98,18 +111,48 @@ public class DshService extends Service {
         NotificationChannel channel = new NotificationChannel(
             CHANNEL_ID, "DeepSeek Harness", NotificationManager.IMPORTANCE_LOW);
         manager.createNotificationChannel(channel);
-        Notification notification = new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("DSH runtime")
             .setContentText("local agent runtime running")
             .setSmallIcon(android.R.drawable.sym_def_app_icon)
             .setOngoing(true)
-            .build();
+            // Tapping the always-present notification opens the device &
+            // permissions sheet: the one place the gate states are visible.
+            .setContentIntent(PendingIntent.getActivity(this, 1,
+                new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(MainActivity.EXTRA_DEVICE_SHEET, true),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        // The kill switch for device control rides on the same notification, so
+        // it is reachable from any app. Re-posted whenever the gate changes.
+        if (DeviceGate.isArmed()) {
+            PendingIntent stop = PendingIntent.getBroadcast(this, 2,
+                new Intent(this, GateReceiver.class).setAction(GateReceiver.ACTION_DISARM),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_lock_lock), "停止操控", stop).build());
+        }
+        Notification notification = builder.build();
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIFICATION_ID, notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
+    }
+
+    /** Re-posts the foreground notification so its "stop control" action tracks the gate. */
+    static void syncControlAction() {
+        DshService service = instance;
+        if (service != null) service.startForegroundTyped();
+    }
+
+    private static String newBridgeToken() {
+        byte[] raw = new byte[24];
+        new java.security.SecureRandom().nextBytes(raw);
+        StringBuilder hex = new StringBuilder(raw.length * 2);
+        for (byte b : raw) hex.append(String.format("%02x", b));
+        return hex.toString();
     }
 
     /**
@@ -183,6 +226,8 @@ public class DshService extends Service {
             // The toolkit plugin (@dsh-external/android-bridge-tools) reads this
             // to reach the native-capability BridgeServer on loopback.
             env.put("DSH_ANDROID_BRIDGE_PORT", "3081");
+            // The same plugin sends it back on /a11y/* and /shell/* calls.
+            env.put("DSH_ANDROID_BRIDGE_TOKEN", bridgeToken);
             env.put("DSH_TELEMETRY_DISABLED", "1");
             env.put("LANG", "en_US.UTF-8");
             env.put("LC_ALL", "en_US.UTF-8");
@@ -194,6 +239,9 @@ public class DshService extends Service {
             workspace.mkdirs();
             builder.directory(workspace);
             builder.redirectErrorStream(true);
+            // Mirror of the in-process token, readable through run-as on a
+            // debuggable build: acceptance drivers forward the Bridge port.
+            writeFile(new File(filesDir, "bridge_token"), bridgeToken + "\n");
 
             appendTail("spawn: " + joinArgv(argv));
             process = builder.start();

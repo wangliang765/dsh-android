@@ -8,19 +8,26 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -33,16 +40,23 @@ public class MainActivity extends Activity {
     private static final String TAG = "dsh-spike";
     private static final int REQUEST_NOTIFICATIONS = 7;
     private static final int REQUEST_PICK_FILE = 11;
+    private static final int REQUEST_PICK_TREE = 12;
+    /** Intent extra: open the "设备与权限" sheet (the foreground notification and the gate prompts use it). */
+    static final String EXTRA_DEVICE_SHEET = "dsh_dev";
 
     /** Pick id the in-flight SAF request is staged under; null when idle. */
     public static volatile String pendingPickId;
     /** JSON args for the in-flight pick (mimeTypes/title), staged by BridgeServer. */
     public static volatile String pendingPickRequest;
+    /** Same staging slot for android_workspace_pick (ACTION_OPEN_DOCUMENT_TREE). */
+    public static volatile String pendingTreeId;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private WebView webView;
     private TextView status;
     private boolean webShown;
+    /** The device & permissions sheet while it is showing; refreshed on resume. */
+    private AlertDialog deviceSheet;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -73,6 +87,8 @@ public class MainActivity extends Activity {
         startRuntime();
         handleSendIntent(getIntent());
         maybeStartPick(getIntent());
+        maybeStartTreePick(getIntent());
+        if (getIntent().getBooleanExtra(EXTRA_DEVICE_SHEET, false)) showDeviceSheet();
     }
 
     /**
@@ -84,6 +100,10 @@ public class MainActivity extends Activity {
         if (intent == null || !intent.hasExtra("dsh_pick")) return;
         String pickId = intent.getStringExtra("dsh_pick");
         if (!pickId.equals(pendingPickId) || pendingPickRequest == null) return;
+        // One-shot: a recreated activity (low-memory rebuild while the picker is
+        // in front) must not replay the relay, or cancelling the picker would
+        // immediately reopen it forever.
+        intent.removeExtra("dsh_pick");
         try {
             JSONObject req = new JSONObject(pendingPickRequest);
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -108,6 +128,35 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** BridgeServer relays android_workspace_pick here: same staging, tree picker. */
+    private void maybeStartTreePick(Intent intent) {
+        if (intent == null || !intent.hasExtra("dsh_tree")) return;
+        String treeId = intent.getStringExtra("dsh_tree");
+        if (!treeId.equals(pendingTreeId)) return;
+        // One-shot, same reason as maybeStartPick: without this, returning from
+        // a cancelled tree picker can relaunch the picker on activity recreate.
+        intent.removeExtra("dsh_tree");
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_TREE);
+        } catch (Exception e) {
+            Log.w(TAG, "tree pick relay failed", e);
+            JSONObject fail = new JSONObject();
+            try {
+                fail.put("ok", false).put("error", String.valueOf(e.getMessage())).put("code", "WORKSPACE_LAUNCH_FAILED");
+            } catch (Exception ignored) {}
+            stagePickResult(treeId, fail);
+        }
+    }
+
+    /** The user-facing picker from the device sheet (no Bridge caller waiting). */
+    private void startTreePicker() {
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_TREE);
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开目录选择器：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
     /** Stages shared text; consumed once the WebView exists. */
     private void handleSendIntent(Intent intent) {
         if (intent == null || !"android.intent.action.SEND".equals(intent.getAction())) return;
@@ -124,7 +173,9 @@ public class MainActivity extends Activity {
         setIntent(intent);
         handleSendIntent(intent);
         maybeStartPick(intent);
+        maybeStartTreePick(intent);
         injectPendingShare();
+        if (intent.getBooleanExtra(EXTRA_DEVICE_SHEET, false)) showDeviceSheet();
     }
 
     /** Injects the queued share into the composer, if the WebView is live. */
@@ -150,6 +201,11 @@ public class MainActivity extends Activity {
         super.onResume();
         instance = this;
         injectPendingShare();
+        // Back from a settings screen the sheet linked to: show the new states.
+        if (deviceSheet != null && deviceSheet.isShowing()) {
+            deviceSheet.dismiss();
+            showDeviceSheet();
+        }
     }
 
     @Override
@@ -168,6 +224,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_PICK_TREE) {
+            onTreePickResult(resultCode, data);
+            return;
+        }
         if (requestCode != REQUEST_PICK_FILE) return;
         String pickId = pendingPickId;
         pendingPickId = null;
@@ -189,8 +249,7 @@ public class MainActivity extends Activity {
                     .put("path", "picked/" + target.getName())
                     .put("displayName", target.getName())
                     .put("sizeBytes", bytes)
-                    .putOpt("mimeType", mime == null ? null : mime)
-                    .put("sourceUri", uri.toString());
+                    .putOpt("mimeType", mime == null ? null : mime);
             }
         } catch (Throwable t) {
             Log.w(TAG, "pick handling failed", t);
@@ -203,15 +262,198 @@ public class MainActivity extends Activity {
         stagePickResult(pickId, out);
     }
 
-    /** Writes the outcome JSON BridgeServer.handlePickFile polls for. */
-    private static void stagePickResult(String pickId, JSONObject out) {
+    /**
+     * SAF directory grant outcome: persist the exact read/write flags the user
+     * granted and stage the result JSON for BridgeServer's poller (or, for a
+     * sheet-initiated pick, just let onResume refresh the row).
+     */
+    private void onTreePickResult(int resultCode, Intent data) {
+        String treeId = pendingTreeId;
+        pendingTreeId = null;
+        JSONObject out = new JSONObject();
         try {
-            File signal = new File(new File(getInstance().getFilesDir(), "picked"), pickId + ".json");
+            Uri uri = data != null ? data.getData() : null;
+            if (resultCode != RESULT_OK || uri == null) {
+                out.put("ok", true).put("picked", false).put("reason", "cancelled");
+            } else {
+                WorkspaceStore.bind(this, uri, data.getFlags());
+                out.put("ok", true).put("picked", true)
+                    .put("handle", WorkspaceStore.handle(this))
+                    .put("displayName", WorkspaceStore.describe(this))
+                    .put("writable", WorkspaceStore.writable(this));
+                Toast.makeText(this, "已绑定目录：" + WorkspaceStore.describe(this), Toast.LENGTH_SHORT).show();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "tree pick handling failed", t);
+            JSONObject fail = new JSONObject();
+            try {
+                fail.put("ok", false).put("error", String.valueOf(t.getMessage())).put("code", "WORKSPACE_BIND_FAILED");
+            } catch (Exception ignored) {}
+            out = fail;
+        }
+        if (treeId != null) stagePickResult(treeId, out);
+    }
+
+    /**
+     * Writes the outcome JSON BridgeServer.handlePickFile polls for. An instance
+     * method on purpose: it runs from onActivityResult, i.e. after onPause
+     * cleared the static instance, so a static here would find nothing and the
+     * tool call would hang until PICK_TIMEOUT.
+     */
+    private void stagePickResult(String pickId, JSONObject out) {
+        try {
+            File signal = new File(new File(getFilesDir(), "picked"), pickId + ".json");
             FileOutputStream fout = new FileOutputStream(signal);
             fout.write(out.toString().getBytes(StandardCharsets.UTF_8));
             fout.close();
         } catch (Exception e) {
             Log.e(TAG, "cannot stage pick result", e);
+        }
+    }
+
+    /**
+     * The "设备与权限" sheet, opened from the foreground notification: one row
+     * per prerequisite of device control with its live state and the settings
+     * screen that changes it. Rebuilt on every open, so the states are current.
+     */
+    private void showDeviceSheet() {
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(dp(20), dp(8), dp(20), 0);
+
+        boolean a11y = DshA11yService.instance != null;
+        boolean canWrite = Settings.System.canWrite(this);
+        boolean shizuku = ShizukuShell.installed(this);
+        boolean armed = DeviceGate.isArmed();
+        Uri self = Uri.parse("package:" + getPackageName());
+
+        rows.addView(deviceRow("无障碍服务", a11y ? "已开启" : "未开启 —— 读取界面、点击、输入和截屏都需要它",
+            "去设置", v -> open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))));
+        if (!a11y) {
+            rows.addView(deviceRow("受限制的设置", "开关若是灰的并提示「受限制的设置」，先在这里允许，再回去打开",
+                "应用信息", v -> open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, self))));
+        }
+        rows.addView(deviceRow("修改系统设置", canWrite ? "已允许" : "未允许 —— 调节亮度需要它",
+            "去设置", v -> open(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, self))));
+        Intent notifications = Build.VERSION.SDK_INT >= 26
+            ? new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
+            : new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, self);
+        rows.addView(deviceRow("确认通知", "设备操控的确认靠通知横幅：请允许通知，并打开「悬浮通知」",
+            "通知设置", v -> open(notifications)));
+        rows.addView(deviceRow("通知使用权", DshNotificationListener.connected()
+                ? "已允许 —— 等待应用通知与媒体控制可用"
+                : "未允许 —— 等待应用通知（android_notification_wait）和媒体控制需要它",
+            "去设置", v -> open(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))));
+        String workspace = WorkspaceStore.describe(this);
+        rows.addView(deviceRow("工作区目录", workspace != null
+                ? "已授权：" + workspace + (WorkspaceStore.writable(this) ? "（可读写）" : "（只读）")
+                : "未选择 —— 让模型在用户选定目录内列目录/读文件/新建文件（SAF 授权）",
+            workspace != null ? "解除" : "选择", v -> {
+                if (WorkspaceStore.bound(this)) {
+                    WorkspaceStore.release(this);
+                    Toast.makeText(this, "已解除目录授权", Toast.LENGTH_SHORT).show();
+                    showDeviceSheet();
+                } else {
+                    startTreePicker();
+                }
+            }));
+        String shizukuProbe = ShizukuShell.lastProbe();
+        rows.addView(deviceRow("Shizuku", !shizuku
+                ? "未安装 —— 执行 adb 级命令（android_shell）需要它；不影响界面操控"
+                : "ok".equals(shizukuProbe)
+                    ? "已安装，shell 可用 —— " + brief(ShizukuShell.lastProbeDetail())
+                    : "已安装，shell 尚未确认 —— 上次："
+                        + ("never".equals(shizukuProbe) ? "未测试" : brief(shizukuProbe + ": " + ShizukuShell.lastProbeDetail())),
+            shizuku ? "测试" : null, shizuku ? v -> testShizuku() : null));
+        rows.addView(deviceRow("设备操控", armed
+                ? "已开启，仅本次运行有效。改动类动作每类首次仍会在通知栏询问"
+                : "未开启。模型第一次需要时会在通知栏请求开启",
+            armed ? "停止操控" : null, v -> {
+                DeviceGate.disarm();
+                Toast.makeText(this, "已停止设备操控", Toast.LENGTH_SHORT).show();
+                showDeviceSheet();
+            }));
+
+        ScrollView scroller = new ScrollView(this);
+        scroller.addView(rows);
+        if (deviceSheet != null) deviceSheet.dismiss();
+        deviceSheet = new AlertDialog.Builder(this)
+            .setTitle("设备与权限")
+            .setView(scroller)
+            .setPositiveButton("关闭", null)
+            .show();
+    }
+
+    /** First line / 80 chars of a probe detail, for the sheet row. */
+    private static String brief(String text) {
+        String squeezed = text == null ? "" : text.replaceAll("\\s+", " ").trim();
+        return squeezed.length() > 80 ? squeezed.substring(0, 80) + "…" : squeezed;
+    }
+
+    /** User-initiated layered check: runs `id` through the Shizuku loader. */
+    private void testShizuku() {
+        Toast.makeText(this, "正在测试 Shizuku（首次可能需要在 Shizuku 里点「允许」）…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String message;
+            try {
+                JSONObject out = ShizukuShell.probe(this);
+                String state = out.optString("state", "?");
+                message = "ok".equals(state)
+                    ? "Shizuku shell 可用：" + brief(out.optString("stdout", ""))
+                    : "未通过（" + state + "）：" + brief(out.optString("error", ""));
+            } catch (Exception e) {
+                message = "测试失败：" + brief(String.valueOf(e.getMessage()));
+            }
+            String finalMessage = message;
+            runOnUiThread(() -> {
+                Toast.makeText(this, finalMessage, Toast.LENGTH_LONG).show();
+                if (deviceSheet != null && deviceSheet.isShowing()) {
+                    deviceSheet.dismiss();
+                    showDeviceSheet();
+                }
+            });
+        }, "dsh-shizuku-probe").start();
+    }
+
+    /** One sheet row: label + state on the left, an optional action button on the right. */
+    private View deviceRow(String label, String state, String action, View.OnClickListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this);
+        title.setText(label);
+        title.setTextSize(16);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        TextView detail = new TextView(this);
+        detail.setText(state);
+        detail.setTextSize(13);
+        texts.addView(title);
+        texts.addView(detail);
+        row.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        if (action != null) {
+            Button button = new Button(this);
+            button.setText(action);
+            button.setOnClickListener(listener);
+            row.addView(button, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+        return row;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void open(Intent intent) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            Log.w(TAG, "cannot open " + intent.getAction(), e);
+            Toast.makeText(this, "无法打开这个设置页面", Toast.LENGTH_SHORT).show();
         }
     }
 

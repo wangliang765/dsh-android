@@ -14,6 +14,14 @@
     <!-- Package visibility (API 30+): without this the PM hides everything but
          a default handful, so app_list sees ~11 of the dozens of installed apps. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+    <!-- Normal permissions that are simply declared, not requested: without the
+         declaration the framework refuses them on every ROM (M2 misread that as
+         a ColorOS restriction; see docs/m2-notes.md pitfall 10). -->
+    <uses-permission android:name="android.permission.VIBRATE"/>
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+    <!-- Special app access: declared here AND granted by the user under
+         Settings → Apps → DSH → "修改系统设置" (brightness_set needs it). -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
     <application
         android:label="DSH"
         android:extractNativeLibs="true"
@@ -37,5 +45,44 @@
             android:name=".DshService"
             android:exported="false"
             android:foregroundServiceType="dataSync"/>
+        <!-- M5 screen control: bound by the system only after the user enables it
+             under Accessibility. Same process as DshService, so A11yBridge reaches
+             it through a static. -->
+        <service
+            android:name=".DshA11yService"
+            android:label="@string/a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config"/>
+        </service>
+        <!-- M6 notification reader: off unless the user grants 通知使用权. Keeps
+             recent notifications in memory so /notify/wait can answer "did the
+             app finish?" with an event; doubles as the MEDIA_CONTENT_CONTROL
+             substitute for /media/control. -->
+        <service
+            android:name=".DshNotificationListener"
+            android:label="@string/notif_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService"/>
+            </intent-filter>
+        </service>
+        <!-- Read-only content:// bridge for files the user picked (share_file). -->
+        <provider
+            android:name=".PickedFileProvider"
+            android:authorities="dev.dsh.spike.picked"
+            android:exported="false"
+            android:grantUriPermissions="true"/>
+        <!-- Answers the operation-gate notification buttons. Not exported: only
+             the PendingIntents DSH itself created can reach it. -->
+        <receiver
+            android:name=".GateReceiver"
+            android:exported="false"/>
     </application>
 </manifest>

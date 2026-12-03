@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="_style.css">
+<style>
+  h1 { font-size: 66px; }
+  li { font-size: 32px; }
+  .card { gap: 32px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="kicker">Known Boundaries · 诚实清单</div>
+    <h1>这些限制也写在 README 里</h1>
+    <ul>
+      <li>无内核级沙盒：工具在手机上全权执行（ADR D5 + 用户知情同意，逐工具确认列 M4）</li>
+      <li>API key 暂存凭证文件，Keystore 迁移列 M3</li>
+      <li>WebP 像素解码 / 编码不可用（头解析可用）</li>
+      <li>厂商省电策略可能杀后台，白名单引导列 M3</li>
+      <li>设备操控（无障碍桥 / Shizuku）已立项待排期</li>
+    </ul>
+    <div class="sub">把边界写清楚，比宣称「完全可用」更值得信任。</div>
+  </div>
+</body>
+</html>

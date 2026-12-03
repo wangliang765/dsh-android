@@ -20,26 +20,36 @@ docs/
   m0-elf-report.md   16KB 页对齐与 ELF 审计明细
   m1-notes.md        M1 装配与真机验收全程（最厚的排障笔记）
   m2-notes.md        M2 Bridge 工具面全程（含厂商 ROM 差异）
+  m5-notes.md        M5 设备操控全程（无障碍桥 / Shizuku shell / 操作闸门）
   patches.md         ⭐ 补丁兼容性总账：改了什么 / 为什么 / 上游升级怎么重推导
 patches/
   android.patch.yml  装配层覆盖：bash-sandbox→bash-local 完整换栈等
 plugins/             ⭐ 端口自有插件（@dsh-external/* 作用域）——上游升级不会孤立它们
   dsh-vision-bridge/   analyze_image 工具（文本模型"长眼睛"）
+  （android-bridge-tools 源码在同级仓库 E:\code\android-bridge-tools，经
+   DSH_ANDROID_PLUGIN_ROOTS 装配；M2 的 17 个桥接工具 + M5 的 9 个设备操控工具
+   + M6 的 11 个（通知等待/媒体/日历/邮件/分享文件/编辑器/条件等待/SAF 工作区）都在里面）
   （dsh-plugin-toggle 已退役：0.2.x 上游第一方 plugin-manager + 插件管理页覆盖其职能）
-android-app/         Java 壳（FGS / WebView / BridgeServer）——仅 3 个文件
+android-app/         Java 壳 8 个文件：FGS/WebView/BridgeServer + M5 的
+                     DshA11yService/A11yBridge/ShizukuShell/DeviceGate/GateReceiver
 assembly/            装配链核心：androidize_payload.py、sharp-shim、验收驱动脚本
   preflight_upstream.py  ⭐ 升级漂移预检（秒级，构建前跑）
 runtime/             Node/bash/rg 闭包解析与 jniLibs 投放（termux 配方裁剪）
-scripts/             rebuild-payload.ps1 全链重建、prep-upstream-worktree.ps1 隔离构建源、build-apk.ps1 打包
+scripts/             rebuild-payload.ps1 全链重建、prep-upstream-worktree.ps1 隔离构建源、
+                     build-apk.ps1 打包、install-apk.ps1（HyperOS USB 安装提示重试）
 ```
 
 ## 架构
 
 ```
 ┌─ APK ────────────────────────────────────────────────────┐
-│  Java 壳：FGS 保活 + 常驻通知                              │
+│  Java 壳：FGS 保活 + 常驻通知（点开「设备与权限」表单，     │
+│           设备操控开启时带「停止操控」急停）                │
 │  ├─ BridgeServer：手写 HTTP/1.1 loopback JSON 服务 :3081   │
-│  │    （通知/剪贴板/分享/SAF/设备信息，结构化错误契约）       │
+│  │    （通知/剪贴板/分享/SAF/设备信息 + M5 设备操控          │
+│  │     /a11y/* 界面读写与截屏、/shell/run adb 级命令；       │
+│  │     设备操控端点要求进程级令牌，动作过 DeviceGate 闸门）   │
+│  ├─ DshA11yService：无障碍服务（树/动作/手势/截屏）          │
 │  ├─ WebView → http://127.0.0.1:<dshPort>（dsh web GUI）    │
 │  └─ ProcessBuilder → node ELF（jniLibs 投放，              │
 │       从 nativeLibraryDir 执行）→ dsh web                   │
@@ -82,14 +92,17 @@ scripts/             rebuild-payload.ps1 全链重建、prep-upstream-worktree.p
 ## 验证体系（全部可重跑）
 
 - **sharp-shim 19 例**（`assembly/sharp-shim/test/`）：`gen-fixtures.js` 确定性生成 10 张 fixture（渐变照片/截图/全不透明 RGBA 陷阱/透明 UI/动画 GIF/EXIF6…），`run-test.mjs` 直接 import **部署包**的 `dsh-attachment-local/lib/index.js`（含全部补丁）走生产全链路。**19/19 通过于 0.2.2-rc.5**。
+- **插件工具冒烟**：`node assembly/bridge-tools-smoke.mjs`——桩注册表跑 `apply()`，用部署树的真实 `defineTool` 编译全部工具 schema（镜像 `ToolsService.register` 的检查），22 个夹具（含反例）按输出 schema 逐个校验并试跑 render/卡片——Java 该回什么形状在这里先定死。
 - **PC 启动冒烟**：`node assembly/loader-dump.mjs`（驱真实 CLI `--dump-config`，断言
-  overlay 组合、端口插件挂载、bundle 零跳过），以及直接跑部署包的
-  `bin.js web --host 127.0.0.1 --port <N>` 启动到就绪。设备无法常连，PC 上跑**同一棵组合树**是发现
+  overlay 组合、端口插件挂载、bundle 零跳过），`node assembly/boot-smoke.mjs`（真实 `web`
+  启动到就绪 + 带 cookie 探首页），以及直接跑部署包的
+  `bin.js web --host 127.0.0.1 --port <N>`。设备无法常连，PC 上跑**同一棵组合树**是发现
   "patch 行被静默跳过""ESM 导入不存在""模块级 ABI 断言"这三类问题的唯一手段。
-  实测：组合 211 entries；就绪 + `/`（303）与插件路由（200），无 token 401，零 pending。
+  实测：组合 210 entries；就绪 + `/`（303）与插件路由（200），无 token 401，零 pending。
 - **升级漂移预检**：`python assembly\preflight_upstream.py --ref <tag>`（结构层：路径/行 id/包名/目录深度/engines/会话格式）+ `--payload <dir>`（一次性列出**全部**漂移锚点 + 挂载行可解析性）。退出码 0 无漂移 / 1 有漂移 / 2 致命。
 - **ELF 审计**：`runtime/tools/elfcheck.py` 静态审计全部投放二进制的 PT_LOAD 对齐（16KB 页要求）。
-- **真机冒烟**：`assembly/m1-accept.mjs`、`m2-accept.mjs`、`tier1-accept.mjs`（经 loopback RPC 直驱）。
+- **真机冒烟**：`assembly/m1-accept.mjs`、`m2-accept.mjs`、`tier1-accept.mjs`（经 loopback RPC 直驱）；
+  `assembly/m5-accept.mjs`（设备操控直驱：令牌/闸门拒绝路径/树/点击/滚动/手势/截屏/shell/急停/旧三项修复/选文件取消，`M5_GATE=root|ui|manual` 三种确认应答方式）。
 - **构建期 fail-loud 契约**：文本锚点漂移、preset 布局变化、插件源缺失、挂载行不可解析、
   插件具名导入不存在——任一发生即**构建失败**，绝不静默产出半适配 payload。
 
@@ -99,11 +112,11 @@ scripts/             rebuild-payload.ps1 全链重建、prep-upstream-worktree.p
 # 前提：pnpm、python(+pyyaml)、Android SDK(build-tools 35/platforms 36)
 
 # 1) 准备隔离的上游构建源（不碰正在使用的 checkout）
-pwsh -File scripts\prep-upstream-worktree.ps1 -Ref dsh-v0.1.5-rc.2
+pwsh -File scripts\prep-upstream-worktree.ps1 -Ref dsh-v0.2.2-rc.5
 #    → E:\code\dsh-upstream-rc（pnpm install + build:lib:host/client + build:web）
 
 # 2) 构建前预检（秒级）
-python assembly\preflight_upstream.py --ref dsh-v0.1.5-rc.2
+python assembly\preflight_upstream.py --ref dsh-v0.2.2-rc.5
 
 # 3) 全链重建 payload + runtime.zip
 pwsh -File scripts\rebuild-payload.ps1 -Upstream E:\code\dsh-upstream-rc
@@ -120,11 +133,20 @@ pwsh -File scripts\build-apk.ps1                     # → dist\dsh-debug.apk
 
 ## 已知边界（诚实清单）
 
-- 无内核级沙盒：工具在手机全权执行（ADR D5 与用户知情同意；App 层逐工具确认对话框列 M4）。
+- 无内核级沙盒：工具在手机全权执行（ADR D5 与用户知情同意；M5 的设备操控另有 App 层
+  操作闸门——默认关闭、横幅逐条确认、可急停，但它是 App 内软约束而非系统级沙盒）。
 - 密钥暂存 SharedPreferences/凭据文件，Keystore 迁移列 M3。
 - WebP 像素解码/编码不可用（头解析可用）；透明+高色数图编码受限于 IMAGE_TOO_LARGE 收缩终止。
 - 厂商省电策略杀后台（HyperOS 冻结连 FGS 一起冻），白名单引导列 M3。
-- M5 设备操控（无障碍桥 / Shizuku）已立项待排期。
+- 设备操控（M5）已在模拟器与 realme RMX3888（ColorOS 16）实机验收；ColorOS 的确认横幅
+  要在通知设置里勾「横幅」复选框（不是「悬浮通知」字样），且 Shizuku 与 DSH 都要设
+  「耗电管理 → 完全允许后台行为」（ColorOS 会把退到后台的它们冻结/杀掉）。
+- Android 16 上 `am force-stop` 会清掉应用的无障碍开启状态（实测）；应用进程重启后
+  ColorOS 还会弹一次「检测到 DSH 获取无障碍权限」，需点「保持开启」。重启手机后 Shizuku
+  服务也会停止，需在 Shizuku 里重新点启动——两者都在「设备与权限」表单里有引导。
+- `android_shell`（Shizuku）在部分 ROM 不可用：ColorOS 16 判定「adb 权限受限」且开发者
+  选项已无「权限监控」开关，授权流程直接拒绝。界面操控（无障碍桥）不受影响；换 Shizuku
+  可用的机型/系统版本即可恢复。
 - API key 走用户自带 provider（模型与中转均可配置）。
 
 ## 许可证

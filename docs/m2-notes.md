@@ -11,15 +11,23 @@
 | android_torch | on→off 循环，闪光灯真实亮灭 |
 | android_open_url | https://example.com 浏览器打开 |
 | android_dial | 拨号盘预填 10086（永不自动拨出） |
-| android_vibrate / brightness_set / set_alarm | **ColorOS 权限拒绝**——结构化错误如实转述（坑 10），按"拒绝路径干净"计 PASS |
+| android_vibrate / brightness_set / set_alarm | 三个工具都报了结构化拒绝——**根因不是 ColorOS**（坑 10，2026-11-30 更正）：清单漏声明，任何 ROM 都会拒绝。M5（docs/m5-notes.md）修复清单后在模拟器上三项全部真实生效 |
 
-### 坑 10：ColorOS 三大 special-permission 拒绝
+### 坑 10：三个工具拒绝——归因勘误（2026-11-30 更正）
 
-`VIBRATE`（允许振动开关）、`WRITE_SETTINGS`（修改系统设置授权）、`SET_ALARM`
-（时钟默认应用声明）在 ColorOS 默认拒绝第三方 App，Android 层抛
-SecurityException → Bridge 包成 BRIDGE_ERROR 干净转述，模型如实告知用户。
-修复二选一：文档化引导开三个开关（一次性）；或 M5 用 Shizuku `pm grant` 自动授予。
-这本身就是 M2 第二条验收线（权限拒绝路径干净反馈）的实证。
+原记录：`VIBRATE`、`WRITE_SETTINGS`、`SET_ALARM` 在 ColorOS 默认拒绝第三方 App，
+SecurityException → 干净转述，并计划"M5 用 Shizuku `pm grant` 自动授予"。
+
+2026-11-30 复查 git 历史发现：`AndroidManifest.xml` 从初始提交起就**从未声明**
+`VIBRATE` / `com.android.alarm.permission.SET_ALARM` / `WRITE_SETTINGS`。前两个是
+normal 权限，声明即生效，不声明在任何 ROM 上都会被拒——当时的"ColorOS 拒绝"
+归因是误判（验收按"结构化报错"计 PASS，没暴露根因）。`WRITE_SETTINGS` 是
+special app access，声明之外还需要用户开「修改系统设置」开关，这一项才真是授权开关。
+另外原计划本身不成立：`pm grant` 授不了清单里没声明的权限（"Permission ... has not
+been requested"），normal 权限也不是 `pm grant` 的可变更类型，`WRITE_SETTINGS`
+走的是 appop（要 `appops set`）。M5 的修复是：清单补声明 + 亮度处理里先校验参数
+再检查授权（缺参返回 BAD_ARGS，未授权返回 WRITE_SETTINGS_DENIED）。
+模拟器验收：三项真实生效；brightness 缺参正确返回 BAD_ARGS。
 
 ## 真机验收结果
 
@@ -109,6 +117,17 @@ Android 系统能力：NotificationManager / ClipboardManager / ACTION_SEND choo
     MANAGE_APP_OPS_MODES 代设不了，只能用户在 设置→应用→DSH→权限 手动打开。
     已固化：/app/list 输出 visibilityRestricted + restrictionHint
     （启动集 <30 判受限），插件 schema/render 把提示转述给模型，由模型引导用户。
+12. **android_pick_file 结果回传链路断**（2026-11-30 静态发现，M5 修复）：
+    `MainActivity.stagePickResult` 是静态方法且用 `getInstance().getFilesDir()`，
+    而 `onActivityResult` 跑在 onPause 之后——实例字段此时必为 null，NPE 被吞掉，
+    信号文件永远不落盘，Bridge 等满 120s 后报 PICK_TIMEOUT。同一条链路上 Java 还
+    返回了 schema 未声明的 `reason`（取消时）与 `sourceUri`（成功时），会被
+    additionalProperties:false 拒掉。修复：stagePickResult 改实例方法用本实例
+    filesDir；Java 去掉 sourceUri；插件 schema 声明 `reason`。
+    模拟器验收：取消路径返回 picked:false, reason:"cancelled" 且过输出校验。
+13. **超时语义的一个坑**：Bridge 的 150s 是 socket 读超时，不限制处理时长；
+    真正的合作式预算在插件侧（AbortSignal.timeout）。新增慢端点（无障碍、shell）
+    时要在 `bridgeTool` 里传比"闸门等待 60s + 动作本身"更长的 timeoutMs。
 
 ## 热部署迭代技巧
 

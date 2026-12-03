@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="_style.css">
+<style>
+  .card { justify-content: flex-start; padding-top: 58px; gap: 22px; }
+  h1 { font-size: 62px; }
+  th, td { padding: 13px 18px; font-size: 24px; }
+  th { font-size: 21px; }
+  td.k { width: 300px; font-size: 24px; }
+  td.n { font-size: 26px; width: 56px; }
+  .foot { font-size: 26px; color: var(--dim); margin-top: 4px; }
+  .foot b { color: var(--warn); }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="kicker">Why It Was Hard</div>
+    <h1>六条硬约束，每一条都有实证</h1>
+    <table>
+      <tr><th></th><th>约束</th><th>后果与对策</th></tr>
+      <tr>
+        <td class="n">1</td>
+        <td class="k">安卓无内核沙盒 runner</td>
+        <td class="v">bwrap 需 user namespace（SELinux 拒绝 App 域）、Landlock 对 untrusted app 拦截 → 每个 shell 调用 fail-closed 抛 <span class="mono warn">SANDBOX_UNAVAILABLE</span>；对策：patch 层完整换栈 bash-sandbox → bash-local</td>
+      </tr>
+      <tr>
+        <td class="n">2</td>
+        <td class="k">process.platform === 'android'</td>
+        <td class="v">上游 <span class="mono">PLATFORM_CHAINS</span> 只认 linux/darwin/win32 → 平台链查空；对策：patch 层门控 + 构建期裁剪 terminal 行</td>
+      </tr>
+      <tr>
+        <td class="n">3</td>
+        <td class="k">npm 按 os 字段选包</td>
+        <td class="v">landlock 平台包声明 <span class="mono">os:['linux']</span> → 安卓装不上；对策：装配期丢弃 optionalDeps，走上游认可的 fail-closed 配置</td>
+      </tr>
+      <tr>
+        <td class="n">4</td>
+        <td class="k">targetSdk ≥ 29 禁止 exec 可写存储</td>
+        <td class="v">自带 bash / rg 无法从 files/ 执行；对策：jniLibs 投放 + <span class="mono">extractNativeLibs=true</span>，从 nativeLibraryDir 执行，符号链接前插 PATH</td>
+      </tr>
+      <tr>
+        <td class="n">5</td>
+        <td class="k">加固 ROM 拒 hardlink(2)</td>
+        <td class="v">App 私有目录内 hardlink 被 SELinux 拒绝 → 「write 成功、edit 失败」的分裂；对策：link→rename 回退补丁 ×3，保留 EEXIST 摘要校验</td>
+      </tr>
+      <tr>
+        <td class="n">6</td>
+        <td class="k">bionic ≠ glibc / musl</td>
+        <td class="v">sharp(libvips) / node-pty / koffi 预编译绑定不可加载；对策：sharp → 纯 JS 像素管线垫片，node-pty / koffi → 惰性抛错 stub</td>
+      </tr>
+    </table>
+    <div class="foot">补丁一律<b>文本锚点 fail-loud</b>：锚点漂移就报错带函数名，绝不静默产出半适配 payload。</div>
+  </div>
+</body>
+</html>

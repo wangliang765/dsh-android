@@ -124,12 +124,24 @@ E:\code\dsh-android\
 - [x] 模型能自主调用 ≥4 个安卓工具并拿到结构化结果（5/5 + 10/10 两轮真机证据；10/10 中 3 项为厂商 ROM 拒绝路径计 PASS）；
 - [x] 权限拒绝路径有干净的工具错误反馈（CLIPBOARD_BLOCKED / NOTIFICATION_DENIED / PICK_TIMEOUT / ColorOS 三项 special-permission 全部结构化转述，模型正确引导用户）。
 
-### M5 — 设备操控（调研后新增，待排期）
+### M5 — 设备操控 ✅ 模拟器验收通过（2026-11-30，见 docs/m5-notes.md）；真机验收待用户配合
 基于 E:\code\参考 八个开源 agent 项目的调研结论（docs/m2-notes.md 附调研摘要）：
 1. 无障碍桥：AccessibilityService → Bridge `/a11y/*`（剪枝树快照+元素序号索引/gesture/input/screenshot），解锁 AI 操作微信/QQ 等 UI；
+   → ✅ 9 个新工具（android_ui_status/tree/click/set_text/scroll/gesture/key/screenshot + android_shell），
+   序号快照 + 过期拒绝（A11Y_STALE_SNAPSHOT/NODE_STALE）、点击三级兜底（动作→可点祖先→中心手势）、
+   截屏走 API 30+ takeScreenshot 存工作区、树遍历带 8s 墙钟预算（WebView 类界面会挂交互）。
 2. Shizuku 扩展：bindUserService + AIDL shell 服务（免 root），pm install/grant、uiautomator dump、am force-stop；顺带自动授予第一档被拒的三项 special permission；
+   → ✅ 改为 **rish 路线**（实现便宜一个量级）：`app_process` 加载 Shizuku 自带 loader dex（运行时从 Shizuku 安装包读取、设只读、带版本戳），
+   `RISH_APPLICATION_ID` 用本包名连 Shizuku 服务器，bash 里 `rish -c` 等价物即 android_shell 工具。
+   实测 DSH 自身进程可 exec app_process（untrusted_app_29 域，SELinux 不拦）。
+   rish 为交互式终端设计：stderr 不转发/退出码恒 0/stdout 随机落本地两流 → 远端 heredoc 包装（stderr 入临时文件、状态回显标记行）+ 本地合并流解析。
+   自动授予那三项 special permission 不需要了：根因是清单漏声明（见 m2-notes 坑 10 勘误），声明即修复。
 3. 安全四层：工具级审批门 + 命令硬黑名单 + LoopGuard 同签名去重 + turn 墙钟预算（借鉴 rikkahub-agent）；
+   → ✅ 审批门（DeviceGate：通知横幅逐条确认/本次都允许/急停，通知而不用对话框以免顶掉目标窗口）
+   + 硬黑名单（灾难性命令）；LoopGuard 与 turn 墙钟预算未实现（列为后续，见 m5-notes 验证清单）。
+   另加：/a11y/* 与 /shell/* 要求进程级令牌（loopback 全机可达）。
 4. after 信封规范：动作后自动附 {foreground_pkg, screen_changed}，省一半观察性调用。
+   → ✅ 所有屏幕动作返回 after；界面读取类含截屏的前台包名取当前活动窗口。
 
 ### M3 — 打磨与固化（时间随 M2 收尾）
 - FGS 生命周期完善（Doze/厂商省电白名单指引）、崩溃自动重启与日志导出、密钥安全审查、

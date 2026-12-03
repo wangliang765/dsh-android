@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<link rel="stylesheet" href="file:///E:/code/dsh-android/video/cards/_style.css">
+<style>
+  .stage { position: relative; width: 1920px; height: 1080px; background:
+      radial-gradient(1100px 620px at 8% -8%, rgba(77,107,254,0.20), transparent 62%),
+      radial-gradient(900px 520px at 104% 108%, rgba(34,211,166,0.12), transparent 60%),
+      var(--bg); }
+  .stage::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+      background-image: linear-gradient(rgba(255,255,255,0.028) 1px, transparent 1px),
+                        linear-gradient(90deg, rgba(255,255,255,0.028) 1px, transparent 1px);
+      background-size: 64px 64px; }
+  .panel { position: absolute; left: 80px; top: 104px; width: 1210px;
+      display: flex; flex-direction: column; gap: 30px; }
+  .panel .kicker { font-size: 27px; }
+  .panel h1 { font-size: 76px; line-height: 1.16; }
+  .panel li { font-size: 30px; }
+  .panel li::before { top: 12px; width: 14px; height: 14px; }
+  .phone-frame { position: absolute; left: 1330px; top: 60px;
+      width: 510px; height: 888px; border-radius: 34px;
+      border: 2px solid rgba(77,107,254,0.55);
+      box-shadow: 0 0 0 10px rgba(9,13,20,0.9), 0 34px 90px rgba(0,0,0,0.6),
+                  0 0 90px rgba(77,107,254,0.16);
+      background: #05070b; }
+  .phone-label { position: absolute; left: 1330px; top: 14px;
+      font-size: 22px; color: var(--dim); letter-spacing: 2px; }
+  .code { margin-top: 6px; padding: 22px 26px; border: 1px solid var(--line);
+      border-radius: 14px; background: rgba(255,255,255,0.035);
+      font-family: var(--mono); font-size: 27px; color: var(--ok); line-height: 1.75;
+      white-space: pre-wrap; }
+  .subband { position: absolute; left: 0; bottom: 0; width: 1920px; height: 132px;
+      background: linear-gradient(180deg, rgba(5,7,11,0), rgba(5,7,11,0.92) 42%); }
+</style></head>
+<body><div class="stage">
+  <div class="panel">
+    <div class="kicker">真机 · realme RMX3888 · Android 16</div>
+    <h1>手机本地跑完整 AI Agent</h1>
+    <ul>
+      <li>不是投屏，不是云容器，不是模拟器</li>
+      <li>Node 24 运行时 + agent 循环 + Web GUI 全在手机里</li>
+      <li>下面是它刚跑的命令</li>
+    </ul>
+    <div class="code"><div>$ uname -m</div><div>aarch64</div></div>
+  </div>
+  <div class="phone-label">真机录屏</div>
+  <div class="phone-frame"></div>
+  <div class="subband"></div>
+</div></body></html>

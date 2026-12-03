@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_label">DSH 设备操控</string>
+    <string name="a11y_description">让 DSH 在你授权后读取当前屏幕的界面元素，并代替你点击、输入和滑动。每次新的动作类别都需要你在通知栏确认；可随时在 DSH 的常驻通知里点「停止操控」收回全部授权。</string>
+    <string name="notif_label">DSH 通知读取</string>
+</resources>
